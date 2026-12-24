@@ -8,337 +8,120 @@ namespace HairGlossStudio.Editor
     [Serializable]
     public class RendererMaterialRecord
     {
+        // 1.0 の記録。同じ生成材質に複数の元材質が記録されているときの区別にだけ使う
         public string rendererHierarchyPath;
         public string rendererGlobalObjectId;
         public int submeshIndex;
+
         public Material originalMaterial;
         public Material generatedMaterial;
         public string[] generatedTexturePaths;
+
+        /// <summary>この生成材質を作ったアバター(または髪)。同じアバターに再適用するときだけ上書きする。</summary>
+        public string ownerId;
+        /// <summary>ツールが作ったままの材質の写し(手直しは含めない)。手で直した項目を見分けるのに使う。</summary>
+        public Material baseline;
     }
 
     /// <summary>
-    /// Persistent ScriptableObject store tracking original hair materials
-    /// so Hair Gloss Studio changes remain 100% non-destructive and reversible.
+    /// 生成した材質と元の材質の対応表。
+    /// 「スロットに今入っている材質」から元の材質を引くので、オブジェクトの名前・階層・シーンには左右されない。
     /// </summary>
     public class HairGlossBackupStore : ScriptableObject
     {
-        public const string DefaultStoreAssetPath = "Assets/HairGlossStudio_Generated/HairGlossBackupStore.asset";
-
         [SerializeField]
         private List<RendererMaterialRecord> records = new List<RendererMaterialRecord>();
 
         public IReadOnlyList<RendererMaterialRecord> Records => records;
 
-        public static HairGlossBackupStore LoadOrCreate(string storeAssetPath = DefaultStoreAssetPath)
+        public static HairGlossBackupStore LoadOrCreate(string assetPath)
         {
-            HairGlossBackupStore store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(storeAssetPath);
-            if (store != null)
-            {
-                return store;
-            }
-
-            string folder = System.IO.Path.GetDirectoryName(storeAssetPath)?.Replace('\\', '/');
-            if (!string.IsNullOrEmpty(folder))
-            {
-                HairTextureGenerator.EnsureFolderExists(folder);
-            }
-
+            var store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(assetPath);
+            if (store != null) return store;
+            HairTextureGenerator.EnsureFolderExists(System.IO.Path.GetDirectoryName(assetPath));
             store = CreateInstance<HairGlossBackupStore>();
-            AssetDatabase.CreateAsset(store, storeAssetPath);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.CreateAsset(store, assetPath);
             return store;
         }
 
-        public void RegisterBackup(
-            Renderer renderer,
-            int submeshIndex,
-            Material originalMaterial,
-            Material generatedMaterial,
-            string[] generatedTexturePaths)
+        /// <summary>
+        /// このツールが作った材質なら true を返し、original に元の材質を入れる(元の材質が消えていれば null)。
+        /// それ以外の材質なら false を返し、original にはその材質自身を入れる。
+        /// </summary>
+        public static bool TryResolveOriginal(Material material, Renderer renderer, int submeshIndex, out Material original)
         {
-            if (renderer == null || originalMaterial == null)
-            {
-                return;
-            }
+            original = material;
+            if (material == null) return false;
 
-            string globalId = GetGlobalIdString(renderer);
-            string hierarchyPath = GetHierarchyPath(renderer.transform);
-
-            if (TryFindRecordIndex(globalId, hierarchyPath, submeshIndex, out int existingIndex))
+            RendererMaterialRecord found = null;
+            string rendererId = null;
+            // 出力先フォルダを変えたあとでも戻せるように、プロジェクト内のすべての対応表を調べる
+            foreach (string guid in AssetDatabase.FindAssets("t:" + nameof(HairGlossBackupStore)))
             {
-                RendererMaterialRecord existing = records[existingIndex];
-                // Preserve the earliest true original material if re-applying gloss
-                if (existing.originalMaterial == null)
+                var store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(AssetDatabase.GUIDToAssetPath(guid));
+                if (store == null) continue;
+                foreach (RendererMaterialRecord r in store.records)
                 {
-                    existing.originalMaterial = originalMaterial;
-                }
-                existing.rendererGlobalObjectId = globalId;
-                existing.rendererHierarchyPath = hierarchyPath;
-                existing.generatedMaterial = generatedMaterial;
-                existing.generatedTexturePaths = generatedTexturePaths ?? Array.Empty<string>();
-            }
-            else
-            {
-                records.Add(new RendererMaterialRecord
-                {
-                    rendererHierarchyPath = hierarchyPath,
-                    rendererGlobalObjectId = globalId,
-                    submeshIndex = submeshIndex,
-                    originalMaterial = originalMaterial,
-                    generatedMaterial = generatedMaterial,
-                    generatedTexturePaths = generatedTexturePaths ?? Array.Empty<string>()
-                });
-            }
-
-            EditorUtility.SetDirty(this);
-            AssetDatabase.SaveAssets();
-        }
-
-        public bool TryGetRecord(Renderer renderer, int submeshIndex, out RendererMaterialRecord record)
-        {
-            record = null;
-            if (renderer == null)
-            {
-                return false;
-            }
-
-            string globalId = GetGlobalIdString(renderer);
-            string hierarchyPath = GetHierarchyPath(renderer.transform);
-
-            if (TryFindRecordIndex(globalId, hierarchyPath, submeshIndex, out int index))
-            {
-                record = records[index];
-                return true;
-            }
-
-            return false;
-        }
-
-        public Material GetOriginalMaterial(Renderer renderer, int submeshIndex)
-        {
-            if (TryGetRecord(renderer, submeshIndex, out RendererMaterialRecord record) && record.originalMaterial != null)
-            {
-                return record.originalMaterial;
-            }
-
-            if (renderer != null)
-            {
-                Material[] mats = renderer.sharedMaterials;
-                if (mats != null && submeshIndex >= 0 && submeshIndex < mats.Length)
-                {
-                    return mats[submeshIndex];
+                    if (r.generatedMaterial != material) continue;
+                    if (found == null) { found = r; continue; }
+                    if (r.originalMaterial == found.originalMaterial) continue;
+                    if (rendererId == null) rendererId = GlobalObjectId.GetGlobalObjectIdSlow(renderer).ToString();
+                    if (r.rendererGlobalObjectId == rendererId && r.submeshIndex == submeshIndex) found = r;
                 }
             }
-
-            return null;
-        }
-
-        public bool HasBackupForRoot(GameObject rootObject)
-        {
-            if (rootObject == null)
-            {
-                return false;
-            }
-
-            var renderers = rootObject.GetComponentsInChildren<Renderer>(true);
-            foreach (Renderer renderer in renderers)
-            {
-                if (renderer == null) continue;
-                Material[] mats = renderer.sharedMaterials;
-                if (mats == null) continue;
-
-                for (int i = 0; i < mats.Length; i++)
-                {
-                    if (TryGetRecord(renderer, i, out RendererMaterialRecord rec) && rec.originalMaterial != null)
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        public bool RestoreTarget(Renderer renderer, int submeshIndex, bool deleteGeneratedAssets = false)
-        {
-            if (renderer == null)
-            {
-                return false;
-            }
-
-            string globalId = GetGlobalIdString(renderer);
-            string hierarchyPath = GetHierarchyPath(renderer.transform);
-
-            if (!TryFindRecordIndex(globalId, hierarchyPath, submeshIndex, out int index))
-            {
-                return false;
-            }
-
-            RendererMaterialRecord record = records[index];
-            if (record.originalMaterial == null)
-            {
-                return false;
-            }
-
-            Material[] sharedMats = renderer.sharedMaterials;
-            if (sharedMats == null || submeshIndex < 0 || submeshIndex >= sharedMats.Length)
-            {
-                return false;
-            }
-
-            Undo.RecordObject(renderer, "Hair Gloss Studio Revert Material");
-            sharedMats[submeshIndex] = record.originalMaterial;
-            renderer.sharedMaterials = sharedMats;
-            EditorUtility.SetDirty(renderer);
-
-            if (deleteGeneratedAssets)
-            {
-                CleanupGeneratedAssets(record, index);
-            }
-
-            records.RemoveAt(index);
-            EditorUtility.SetDirty(this);
-            AssetDatabase.SaveAssets();
+            if (found == null) return false;
+            original = found.originalMaterial;
             return true;
         }
 
-        public int RestoreAllUnderRoot(GameObject rootObject, bool deleteGeneratedAssets = false)
+        /// <summary>同じアバターの同じ元材質に、前に適用したときの記録。なければ null。</summary>
+        public RendererMaterialRecord FindReusable(GameObject owner, Material original)
         {
-            if (rootObject == null)
-            {
-                return 0;
-            }
-
-            int restoredCount = 0;
-            var renderers = rootObject.GetComponentsInChildren<Renderer>(true);
-            foreach (Renderer renderer in renderers)
-            {
-                if (renderer == null) continue;
-                Material[] mats = renderer.sharedMaterials;
-                if (mats == null) continue;
-
-                for (int i = 0; i < mats.Length; i++)
-                {
-                    if (RestoreTarget(renderer, i, deleteGeneratedAssets))
-                    {
-                        restoredCount++;
-                    }
-                }
-            }
-
-            return restoredCount;
+            string saved = SavedId(owner), session = SessionId(owner);
+            return records.Find(r => r.generatedMaterial != null && r.originalMaterial == original &&
+                                     !string.IsNullOrEmpty(r.ownerId) && (r.ownerId == saved || r.ownerId == session));
         }
 
-        private void CleanupGeneratedAssets(RendererMaterialRecord record, int skipIndex)
+        public void Register(RendererMaterialRecord record, GameObject owner, Material original, Material generated, Material pristine, string[] texturePaths)
         {
-            // Only delete generated assets if no remaining record still references them
-            bool matInUse = false;
-            for (int i = 0; i < records.Count; i++)
+            if (record == null)
             {
-                if (i == skipIndex) continue;
-                if (records[i].generatedMaterial == record.generatedMaterial)
-                {
-                    matInUse = true;
-                    break;
-                }
+                record = new RendererMaterialRecord();
+                records.Add(record);
             }
-
-            if (!matInUse && record.generatedMaterial != null)
+            record.ownerId = SavedId(owner) ?? SessionId(owner);
+            record.originalMaterial = original;
+            record.generatedMaterial = generated;
+            record.generatedTexturePaths = texturePaths;
+            if (record.baseline == null)
             {
-                string matPath = AssetDatabase.GetAssetPath(record.generatedMaterial);
-                if (!string.IsNullOrEmpty(matPath))
-                {
-                    AssetDatabase.DeleteAsset(matPath);
-                }
+                record.baseline = new Material(pristine) { hideFlags = HideFlags.HideInHierarchy };
+                AssetDatabase.AddObjectToAsset(record.baseline, this);
             }
-
-            if (record.generatedTexturePaths == null)
-            {
-                return;
-            }
-
-            foreach (string texPath in record.generatedTexturePaths)
-            {
-                if (string.IsNullOrEmpty(texPath)) continue;
-                bool texInUse = false;
-                for (int i = 0; i < records.Count; i++)
-                {
-                    if (i == skipIndex || records[i].generatedTexturePaths == null) continue;
-                    foreach (string otherPath in records[i].generatedTexturePaths)
-                    {
-                        if (string.Equals(texPath, otherPath, StringComparison.OrdinalIgnoreCase))
-                        {
-                            texInUse = true;
-                            break;
-                        }
-                    }
-                    if (texInUse) break;
-                }
-
-                if (!texInUse)
-                {
-                    AssetDatabase.DeleteAsset(texPath);
-                }
-            }
+            LilToonMaterialConfigurator.CopyAll(record.baseline, pristine);
+            record.baseline.name = generated.name + " (baseline)";
+            EditorUtility.SetDirty(record.baseline);
+            EditorUtility.SetDirty(this);
         }
 
-        private bool TryFindRecordIndex(string globalId, string hierarchyPath, int submeshIndex, out int index)
+        /// <summary>シーンに保存済みのオブジェクトの ID。未保存なら null。</summary>
+        private static string SavedId(GameObject owner)
         {
-            for (int i = 0; i < records.Count; i++)
-            {
-                RendererMaterialRecord r = records[i];
-                if (r.submeshIndex != submeshIndex) continue;
-
-                if (!string.IsNullOrEmpty(globalId) &&
-                    string.Equals(r.rendererGlobalObjectId, globalId, StringComparison.Ordinal))
-                {
-                    index = i;
-                    return true;
-                }
-            }
-
-            for (int i = 0; i < records.Count; i++)
-            {
-                RendererMaterialRecord r = records[i];
-                if (r.submeshIndex != submeshIndex) continue;
-
-                if (!string.IsNullOrEmpty(hierarchyPath) &&
-                    string.Equals(r.rendererHierarchyPath, hierarchyPath, StringComparison.Ordinal))
-                {
-                    index = i;
-                    return true;
-                }
-            }
-
-            index = -1;
-            return false;
+            GlobalObjectId id = GlobalObjectId.GetGlobalObjectIdSlow(owner);
+            return id.targetObjectId == 0 || id.assetGUID.Empty() ? null : id.ToString();
         }
 
-        public static string GetGlobalIdString(UnityEngine.Object obj)
+        /// <summary>まだ保存していないオブジェクト用の、今回の Unity 起動中だけ有効な ID。</summary>
+        private static string SessionId(GameObject owner)
         {
-            if (obj == null)
+            const string key = "HairGlossStudio.Session";
+            string session = SessionState.GetString(key, "");
+            if (session == "")
             {
-                return string.Empty;
+                session = Guid.NewGuid().ToString("N");
+                SessionState.SetString(key, session);
             }
-            return GlobalObjectId.GetGlobalObjectIdSlow(obj).ToString();
-        }
-
-        public static string GetHierarchyPath(Transform transform)
-        {
-            if (transform == null)
-            {
-                return string.Empty;
-            }
-
-            var stack = new Stack<string>();
-            Transform current = transform;
-            while (current != null)
-            {
-                stack.Push(current.name);
-                current = current.parent;
-            }
-
-            return string.Join("/", stack);
+            return $"session:{session}:{owner.GetInstanceID()}";
         }
     }
 }

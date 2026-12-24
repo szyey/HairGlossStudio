@@ -1,440 +1,342 @@
-using System;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
 
 namespace HairGlossStudio.Editor
 {
+    /// <summary>ツヤ用の画像一式。プレビューではメモリ上、適用時は保存したアセット。</summary>
+    public sealed class HairGlossTextures
+    {
+        /// <summary>輪の位置と形。髪に固定される。</summary>
+        public Texture2D ringMask;
+        /// <summary>明るい髪で、輪の周りを濃くする範囲。</summary>
+        public Texture2D shadeMask;
+        /// <summary>見る角度による強弱(MatCap)。すべての髪で同じ画像を使う。</summary>
+        public Texture2D matCap;
+
+        public void DestroyMasks()
+        {
+            if (ringMask != null) Object.DestroyImmediate(ringMask);
+            if (shadeMask != null) Object.DestroyImmediate(shadeMask);
+            ringMask = shadeMask = null;
+        }
+    }
+
     /// <summary>
-    /// Generates hair flow normal maps, Angel Ring MatCap textures, and gloss masks
-    /// from flow analysis results and HairGlossSettings.
+    /// 輪のマスクと MatCap を作る。輪の高さ・太さ・毛束の明暗はマスクが決め、MatCap は視点によるゆるやかな強弱だけを受け持つ。
     /// </summary>
     public static class HairTextureGenerator
     {
-        public class SavedTextureSet
+        private const int MatCapSize = 512;
+
+        // ---------------------------------------------------------------- 毛筋の模様
+
+        /// <summary>
+        /// 毛流れに沿ってノイズを伸ばした模様(0〜1、平均 0.5)。輪の縁を毛束に沿って崩すのに使う。
+        /// </summary>
+        public static float[] StrandPattern(HairAnalysis f, StrandRelief relief)
         {
-            public Texture2D normalMap;
-            public Texture2D matCap;
-            public Texture2D mask;
-            public string normalMapPath;
-            public string matCapPath;
-            public string maskPath;
+            int size = f.size, n = size * size;
+            float scale = size / 1024f;
+            var rng = new System.Random(12345);
+            var noise = new float[n];
+            switch (relief)
+            {
+                case StrandRelief.Smooth:
+                    AddNoise(noise, size, Mathf.Max(4f, 28f * scale), 1f, rng);
+                    break;
+                case StrandRelief.Fine:
+                    AddNoise(noise, size, Mathf.Max(1f, 2.4f * scale), 0.9f, rng);
+                    AddNoise(noise, size, Mathf.Max(2f, 7f * scale), 0.55f, rng);
+                    break;
+                default:
+                    AddNoise(noise, size, Mathf.Max(2f, 8f * scale), 1f, rng);
+                    AddNoise(noise, size, Mathf.Max(4f, 22f * scale), 0.55f, rng);
+                    break;
+            }
+
+            int steps = Mathf.Max(8, Mathf.RoundToInt(30f * scale));
+            var h = new float[n];
+            double mean = 0, square = 0;
+            int filled = 0;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    int i = y * size + x;
+                    if (!f.filled[i]) continue;
+                    float sum = noise[i];
+                    int count = 1;
+                    for (int sign = -1; sign <= 1; sign += 2)
+                    {
+                        float px = x + 0.5f, py = y + 0.5f;
+                        Vector2 prev = f.flow[i] * sign;
+                        int j = i;
+                        for (int s = 0; s < steps; s++)
+                        {
+                            Vector2 d = f.flow[j];
+                            if (Vector2.Dot(d, prev) < 0f) d = -d;
+                            prev = d;
+                            px += d.x;
+                            py += d.y;
+                            int cx = (int)px, cy = (int)py;
+                            if (cx < 0 || cy < 0 || cx >= size || cy >= size) break;
+                            j = cy * size + cx;
+                            if (!f.filled[j]) break;
+                            sum += noise[j];
+                            count++;
+                        }
+                    }
+                    h[i] = sum / count;
+                    mean += h[i];
+                    square += h[i] * h[i];
+                    filled++;
+                }
+            }
+            if (filled == 0) return h;
+
+            mean /= filled;
+            float std = (float)System.Math.Sqrt(System.Math.Max(1e-12, square / filled - mean * mean));
+            for (int i = 0; i < n; i++)
+            {
+                h[i] = f.filled[i] ? Mathf.Clamp01(0.5f + (h[i] - (float)mean) / std * 0.22f) : 0.5f;
+            }
+            return h;
         }
 
-        public static Texture2D GenerateFlowNormalMap(
-            HairFlowAnalyzer.AnalysisResult analysis,
-            HairGlossSettings settings)
+        private static void AddNoise(float[] dst, int size, float cell, float gain, System.Random rng)
         {
-            int w = analysis.width;
-            int h = analysis.height;
-            int count = w * h;
-
-            Texture2D tex = new Texture2D(w, h, TextureFormat.RGBA32, true, true);
-            tex.name = "HairFlowNormal_Preview";
-            tex.wrapMode = TextureWrapMode.Repeat;
-
-            Color[] pixels = new Color[count];
-            if (settings.strandBumpScale <= 0.001f)
+            int gw = Mathf.CeilToInt(size / cell) + 2;
+            var grid = new float[gw * gw];
+            for (int i = 0; i < grid.Length; i++) grid[i] = (float)rng.NextDouble() - 0.5f;
+            for (int y = 0; y < size; y++)
             {
-                Color flatNormal = new Color(0.5f, 0.5f, 1f, 1f);
-                for (int i = 0; i < count; i++)
+                float fy = y / cell;
+                int iy = (int)fy;
+                float ty = fy - iy;
+                ty = ty * ty * (3f - 2f * ty);
+                for (int x = 0; x < size; x++)
                 {
-                    pixels[i] = flatNormal;
-                }
-                tex.SetPixels(pixels);
-                tex.Apply(true, false);
-                return tex;
-            }
-
-            // Build deterministic multi-octave noise buffer
-            float[] noiseField = new float[count];
-            float coarseFreq = Mathf.Max(8f, settings.strandFrequency * 0.55f);
-            float fineFreq = Mathf.Max(16f, settings.strandFrequency * 1.85f);
-
-            for (int y = 0; y < h; y++)
-            {
-                float v = (float)y / h;
-                int row = y * w;
-                for (int x = 0; x < w; x++)
-                {
-                    float u = (float)x / w;
-                    float n1 = ValueNoise(u * coarseFreq, v * coarseFreq, 17);
-                    float n2 = ValueNoise(u * fineFreq, v * fineFreq, 93);
-                    noiseField[row + x] = 0.6f * n1 + 0.4f * n2;
+                    float fx = x / cell;
+                    int ix = (int)fx;
+                    float tx = fx - ix;
+                    tx = tx * tx * (3f - 2f * tx);
+                    float low = Mathf.Lerp(grid[iy * gw + ix], grid[iy * gw + ix + 1], tx);
+                    float high = Mathf.Lerp(grid[(iy + 1) * gw + ix], grid[(iy + 1) * gw + ix + 1], tx);
+                    dst[y * size + x] += Mathf.Lerp(low, high, ty) * gain;
                 }
             }
-
-            // Line Integral Convolution (LIC) along the analyzed flow vector field
-            float[] heightField = new float[count];
-            const int halfSteps = 8;
-            const float stepPx = 1.25f;
-
-            for (int y = 0; y < h; y++)
-            {
-                int row = y * w;
-                for (int x = 0; x < w; x++)
-                {
-                    int idx = row + x;
-                    float sum = noiseField[idx];
-                    int samples = 1;
-
-                    // Trace forward along flow
-                    float fx = x + 0.5f;
-                    float fy = y + 0.5f;
-                    for (int s = 0; s < halfSteps; s++)
-                    {
-                        int ix = Mathf.Clamp((int)fx, 0, w - 1);
-                        int iy = Mathf.Clamp((int)fy, 0, h - 1);
-                        Vector2 dir = analysis.flowField[iy * w + ix];
-                        fx += dir.x * stepPx;
-                        fy += dir.y * stepPx;
-
-                        int sx = Mathf.Clamp((int)fx, 0, w - 1);
-                        int sy = Mathf.Clamp((int)fy, 0, h - 1);
-                        sum += noiseField[sy * w + sx];
-                        samples++;
-                    }
-
-                    // Trace backward along flow
-                    fx = x + 0.5f;
-                    fy = y + 0.5f;
-                    for (int s = 0; s < halfSteps; s++)
-                    {
-                        int ix = Mathf.Clamp((int)fx, 0, w - 1);
-                        int iy = Mathf.Clamp((int)fy, 0, h - 1);
-                        Vector2 dir = analysis.flowField[iy * w + ix];
-                        fx -= dir.x * stepPx;
-                        fy -= dir.y * stepPx;
-
-                        int sx = Mathf.Clamp((int)fx, 0, w - 1);
-                        int sy = Mathf.Clamp((int)fy, 0, h - 1);
-                        sum += noiseField[sy * w + sx];
-                        samples++;
-                    }
-
-                    float licVal = sum / samples;
-
-                    // Fold in slight texture luminance relief so painted strands align with normals
-                    float texContrast = analysis.luminanceMap[idx] - 0.5f;
-                    heightField[idx] = licVal + texContrast * 0.15f;
-                }
-            }
-
-            // Convert height field to tangent-space normal map
-            float bumpSlope = Mathf.Lerp(1.2f, 5.5f, Mathf.Clamp01(settings.strandBumpScale * 0.65f));
-            for (int y = 0; y < h; y++)
-            {
-                int ym = Mathf.Max(0, y - 1);
-                int yp = Mathf.Min(h - 1, y + 1);
-                int row = y * w;
-
-                for (int x = 0; x < w; x++)
-                {
-                    int xm = Mathf.Max(0, x - 1);
-                    int xp = Mathf.Min(w - 1, x + 1);
-
-                    float hL = heightField[row + xm];
-                    float hR = heightField[row + xp];
-                    float hD = heightField[ym * w + x];
-                    float hU = heightField[yp * w + x];
-
-                    float dx = (hR - hL) * bumpSlope;
-                    float dy = (hU - hD) * bumpSlope;
-
-                    float occ = analysis.paddedOccupancyMask[row + x];
-                    dx *= occ;
-                    dy *= occ;
-
-                    Vector3 normal = new Vector3(-dx, -dy, 1f).normalized;
-                    pixels[row + x] = new Color(
-                        normal.x * 0.5f + 0.5f,
-                        normal.y * 0.5f + 0.5f,
-                        normal.z * 0.5f + 0.5f,
-                        1f);
-                }
-            }
-
-            tex.SetPixels(pixels);
-            tex.Apply(true, false);
-            return tex;
         }
 
-        public static Texture2D GenerateGlossMatCap(
-            HairGlossSettings settings,
-            Color averageMainTexColor,
-            int overrideSize = 0)
+        // ---------------------------------------------------------------- 輪と、その周り
+
+        /// <param name="frontLift">正面の輪を後ろの何倍の光にするか。材質の色を同じ倍率で明るくし、正面以外を割り戻す。</param>
+        public static Color32[] RingMask(HairAnalysis f, float[] strand, HairGlossSettings s, float frontLift)
         {
-            int size = overrideSize > 0
-                ? Mathf.Clamp(overrideSize, 128, 1024)
-                : Mathf.Clamp(settings.textureResolution, 256, 1024);
-
-            Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, true, false);
-            tex.name = "HairGlossMatCap_Preview";
-            tex.wrapMode = TextureWrapMode.Clamp;
-
-            Color tint = Color.Lerp(
-                settings.glossColor,
-                new Color(
-                    settings.glossColor.r * averageMainTexColor.r * 1.35f,
-                    settings.glossColor.g * averageMainTexColor.g * 1.35f,
-                    settings.glossColor.b * averageMainTexColor.b * 1.35f,
-                    1f),
-                settings.mainTexColorBlend);
-
-            float width = Mathf.Max(0.03f, settings.highlightWidth * 0.55f);
-            float coreExp = Mathf.Lerp(1.6f, 4.8f, settings.angelRingSharpness);
-            float strandShimmerStrength = Mathf.Clamp01(settings.strandBumpScale) * 0.24f;
-
-            Color[] pixels = new Color[size * size];
-
-            for (int py = 0; py < size; py++)
+            float[] values = MaskValues(f, strand, s, false);
+            if (frontLift > 1.001f)
             {
-                float y = ((py + 0.5f) / size) * 2f - 1f;
-                int row = py * size;
-
-                for (int px = 0; px < size; px++)
+                for (int i = 0; i < values.Length; i++)
                 {
-                    float x = ((px + 0.5f) / size) * 2f - 1f;
-                    float r2 = x * x + y * y;
-
-                    // Clamp outside sphere rim softly for clean mipmapping
-                    float sx = x;
-                    float sy = y;
-                    float nz;
-                    float rimFade = 1f;
-                    if (r2 > 1f)
-                    {
-                        float r = Mathf.Sqrt(r2);
-                        sx /= r;
-                        sy /= r;
-                        nz = 0f;
-                        rimFade = Mathf.Clamp01(1f - (r - 1f) * 8f);
-                    }
-                    else
-                    {
-                        nz = Mathf.Sqrt(1f - r2);
-                    }
-
-                    float band;
-                    if (settings.enableAngelRing)
-                    {
-                        float yCenter = settings.angelRingHeight - settings.angelRingArch * (sx * sx);
-                        float dy = (sy - yCenter) / width;
-
-                        float sharpCore = Mathf.Exp(-dy * dy * coreExp);
-                        float softHalo = Mathf.Exp(-dy * dy * 0.85f);
-                        float secondaryThin = Mathf.Exp(-Mathf.Pow(dy - 0.9f, 2f) * 6.5f) * 0.22f;
-
-                        float glossProfile = 0.72f * sharpCore + 0.28f * softHalo + secondaryThin;
-                        float matteProfile = Mathf.Pow(softHalo, 0.75f) * 0.62f;
-
-                        band = Mathf.Lerp(matteProfile, glossProfile, settings.smoothness);
-                    }
-                    else
-                    {
-                        float hemi = Mathf.Clamp01(0.5f + 0.5f * sy);
-                        band = Mathf.Pow(hemi, Mathf.Lerp(1.2f, 3.0f, settings.smoothness)) * 0.55f;
-                    }
-
-                    // Multi-frequency fiber shimmer across X
-                    float shimmer = 1f;
-                    if (strandShimmerStrength > 0.001f)
-                    {
-                        float wave = 0.5f + 0.3f * Mathf.Sin(sx * 38f) + 0.2f * Mathf.Sin(sx * 91f + 1.3f);
-                        shimmer = Mathf.Lerp(1f - strandShimmerStrength, 1f + strandShimmerStrength * 0.35f, wave);
-                    }
-
-                    float edgeAtten = Mathf.Pow(Mathf.Max(0.04f, nz), 0.35f) * Mathf.Clamp01(1f - sx * sx * 0.5f);
-                    float value = band * shimmer * edgeAtten * rimFade;
-
-                    pixels[row + px] = new Color(
-                        Mathf.Clamp01(tint.r * value),
-                        Mathf.Clamp01(tint.g * value),
-                        Mathf.Clamp01(tint.b * value),
-                        1f);
+                    values[i] *= Mathf.Lerp(1f / frontLift, 1f, Frontness(f.azimuth[i]));
                 }
             }
-
-            tex.SetPixels(pixels);
-            tex.Apply(true, false);
-            return tex;
+            return ToGray(values);
         }
 
-        public static Texture2D GenerateGlossMask(
-            HairFlowAnalyzer.AnalysisResult analysis,
-            HairGlossSettings settings)
+        public static Color32[] ShadeMask(HairAnalysis f, float[] strand, HairGlossSettings s) =>
+            ToGray(MaskValues(f, strand, s, true));
+
+        private static float[] MaskValues(HairAnalysis f, float[] strand, HairGlossSettings s, bool surround)
         {
-            int w = analysis.width;
-            int h = analysis.height;
-            int count = w * h;
+            float jag = s.relief == StrandRelief.Smooth ? 0.5f : s.relief == StrandRelief.Fine ? 1.5f : 2.2f;
+            float floor = s.relief == StrandRelief.Smooth ? 0.70f : s.relief == StrandRelief.Fine ? 0.45f : 0.30f;
+            float fineShare = s.relief == StrandRelief.Fine ? 0.70f : 0.35f;
+            float center = Mathf.Clamp(s.ringHeight, HairGlossSettings.MinRingHeight, HairGlossSettings.MaxRingHeight);
+            float sigma = Mathf.Max(1f, s.ringWidth);
 
-            Texture2D tex = new Texture2D(w, h, TextureFormat.RGBA32, true, true);
-            tex.name = "HairGlossMask_Preview";
-            tex.wrapMode = TextureWrapMode.Clamp;
+            var result = new float[f.polar.Length];
+            float[] coarse = RandomTable(34, 4021), fine = RandomTable(96, 977);
+            float[] shadeEdge = Spread(RandomTable(96, 6113)), shadeAmount = Spread(RandomTable(110, 5231)), shadeFine = Spread(RandomTable(250, 733));
 
-            Color[] pixels = new Color[count];
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < result.Length; i++)
             {
-                float rt = analysis.rootTipMap[i];
-                float rootMask = settings.rootFalloff > 0.001f
-                    ? Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(rt / settings.rootFalloff))
-                    : 1f;
-                float tipMask = settings.tipFalloff > 0.001f
-                    ? Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((1f - rt) / settings.tipFalloff))
-                    : 1f;
+                float polar = f.polar[i];
+                if (!f.filled[i] || polar >= HairAnalysis.OffHead) continue;
 
-                float occ = analysis.paddedOccupancyMask[i];
-                float creaseMod = Mathf.Lerp(0.65f, 1f, Mathf.Clamp01(analysis.luminanceMap[i] * 1.5f));
-                float val = Mathf.Clamp01(occ * rootMask * tipMask * creaseMod);
+                // アホ毛やつむじの先は光らせない
+                float crownFade = Ramp(6f, 18f, polar);
+                // 肩に垂れた毛束と同じ画素を使っている所には描かない
+                float keep = 1f - Ramp(0.15f, 0.40f, f.lowShare[i]);
+                // 明暗は主に頭の向きで決める。UV の毛筋だけだと、毛束の境目で光が切れる
+                float uvStrand = Mathf.Clamp((strand[i] - 0.5f) / 0.22f, -2.5f, 2.5f);
+                float z = TuftVariation(f.azimuth[i], coarse, fine, fineShare) + uvStrand * 0.15f;
+                float d = polar - center;
 
-                pixels[i] = new Color(val, val, val, 1f);
+                float ring = 0f;
+                if (s.enableAngelRing)
+                {
+                    float q = (d - Mathf.Clamp(z, -1.5f, 1.5f) * jag * 0.7f) / sigma;
+                    ring = Mathf.Exp(-0.5f * q * q);
+                }
+
+                if (!surround)
+                {
+                    if (s.softGlow)
+                    {
+                        float q = d / (sigma * 2.3f);
+                        ring += (s.enableAngelRing ? 0.10f : 0.45f) * Mathf.Exp(-0.5f * q * q) * (1f - ring);
+                    }
+                    result[i] = Mathf.Clamp01(ring * Mathf.Lerp(floor, 1f, Ramp(-1.3f, 1.0f, z)) * crownFade * keep);
+                    continue;
+                }
+
+                // 輪の外側だけを濃くする。横一直線の影に見えないよう、毛束ごとに高さ・長さ・濃さを変え、毛先へ向けて消す
+                float edge = Mathf.Clamp(TuftVariation(f.azimuth[i], shadeEdge, shadeFine, 0.40f) + uvStrand * 0.30f, -1.5f, 1.5f);
+                float bundle = TuftVariation(f.azimuth[i], shadeAmount, shadeFine, 0.45f) + uvStrand * 0.50f;
+                float start = sigma * (0.95f + 0.50f * edge);
+                float depth = Mathf.Clamp01((d - start) / (sigma * 2.8f));
+                float tuft = Ramp(-1.5f + 1.7f * depth, 0.7f + 1.1f * depth, bundle);
+                float tail = Mathf.Max(0f, d - start) / (sigma * 1.6f);
+                float below = Ramp(start - sigma, start + sigma * 0.6f, d) * Mathf.Exp(-0.5f * tail * tail) * (1f - Ramp(90f, 120f, polar));
+                float up = (-d - sigma * 1.5f) / (sigma * 1.3f);
+                float above = d < 0f ? 0.35f * Mathf.Exp(-0.5f * up * up) : 0f;
+                // 前髪は短く、濃くするとツヤより暗さが目立つため弱める
+                float amount = Mathf.Lerp(0.28f, 1f, tuft) * Mathf.Lerp(1f, 0.45f, Frontness(f.azimuth[i]));
+                result[i] = Mathf.Clamp01((below + above) * amount * (1f - ring * 0.85f) * crownFade * keep);
             }
-
-            tex.SetPixels(pixels);
-            tex.Apply(true, false);
-            return tex;
+            return result;
         }
 
-        public static SavedTextureSet SaveTexturesAsAssets(
-            string outputFolder,
-            string baseName,
-            Texture2D normalMap,
-            Texture2D matCap,
-            Texture2D mask,
-            HairGlossSettings settings)
+        private static float Ramp(float from, float to, float x) => Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(from, to, x));
+
+        /// <summary>正面の前髪で 1、横より後ろで 0。</summary>
+        private static float Frontness(Vector2 azimuth) => Ramp(0.05f, 0.75f, azimuth.y);
+
+        /// <summary>頭を真上から見た向きで決まる、毛束ごとの明暗(おおむね -1.5〜1.5)。</summary>
+        private static float TuftVariation(Vector2 azimuth, float[] coarse, float[] fine, float fineShare)
         {
-            EnsureFolderExists(outputFolder);
-            string safeBase = SanitizeFileName(baseName);
+            if (azimuth.sqrMagnitude < 1e-8f) return 0f;
+            float t = Mathf.Atan2(azimuth.x, azimuth.y) / (2f * Mathf.PI) + 0.5f;
+            return (Cyclic(t, coarse) * (1f - fineShare) + Cyclic(t, fine) * fineShare) * 3f;
+        }
 
-            string normalPath = Path.Combine(outputFolder, $"{safeBase}_FlowNormal.png").Replace('\\', '/');
-            string matCapPath = Path.Combine(outputFolder, $"{safeBase}_GlossMatCap.png").Replace('\\', '/');
-            string maskPath = Path.Combine(outputFolder, $"{safeBase}_GlossMask.png").Replace('\\', '/');
+        private static float Cyclic(float t, float[] table)
+        {
+            float x = t * table.Length;
+            int i = Mathf.FloorToInt(x), n = table.Length;
+            float k = x - i;
+            k = k * k * (3f - 2f * k);
+            return Mathf.Lerp(table[((i % n) + n) % n], table[(((i + 1) % n) + n) % n], k);
+        }
 
-            File.WriteAllBytes(normalPath, normalMap.EncodeToPNG());
-            File.WriteAllBytes(matCapPath, matCap.EncodeToPNG());
-            File.WriteAllBytes(maskPath, mask.EncodeToPNG());
+        private static float[] RandomTable(int n, int seed)
+        {
+            var rng = new System.Random(seed);
+            var t = new float[n];
+            for (int i = 0; i < n; i++) t[i] = (float)rng.NextDouble() - 0.5f;
+            return t;
+        }
 
-            AssetDatabase.ImportAsset(normalPath, ImportAssetOptions.ForceUpdate);
-            AssetDatabase.ImportAsset(matCapPath, ImportAssetOptions.ForceUpdate);
-            AssetDatabase.ImportAsset(maskPath, ImportAssetOptions.ForceUpdate);
+        /// <summary>濃い毛束が何本も固まって染みに見えるのを防ぐため、隣との偏りをならす。</summary>
+        private static float[] Spread(float[] t)
+        {
+            int n = t.Length;
+            var r = new float[n];
+            for (int i = 0; i < n; i++) r[i] = (t[i] - 0.5f * (t[(i + n - 1) % n] + t[(i + 1) % n])) * 0.82f;
+            return r;
+        }
 
-            ConfigureTextureImporter(
-                normalPath,
-                TextureImporterType.NormalMap,
-                false,
-                TextureWrapMode.Repeat,
-                settings.textureResolution);
-
-            ConfigureTextureImporter(
-                matCapPath,
-                TextureImporterType.Default,
-                true,
-                TextureWrapMode.Clamp,
-                Mathf.Clamp(settings.textureResolution, 256, 1024));
-
-            ConfigureTextureImporter(
-                maskPath,
-                TextureImporterType.Default,
-                false,
-                TextureWrapMode.Clamp,
-                settings.textureResolution);
-
-            return new SavedTextureSet
+        private static Color32[] ToGray(float[] values)
+        {
+            var px = new Color32[values.Length];
+            for (int i = 0; i < px.Length; i++)
             {
-                normalMap = AssetDatabase.LoadAssetAtPath<Texture2D>(normalPath),
-                matCap = AssetDatabase.LoadAssetAtPath<Texture2D>(matCapPath),
-                mask = AssetDatabase.LoadAssetAtPath<Texture2D>(maskPath),
-                normalMapPath = normalPath,
-                matCapPath = matCapPath,
-                maskPath = maskPath
+                byte v = (byte)Mathf.RoundToInt(Mathf.Clamp01(values[i]) * 255f);
+                px[i] = new Color32(v, v, v, 255);
+            }
+            return px;
+        }
+
+        // ---------------------------------------------------------------- 画像の作成と保存
+
+        public static Texture2D CreateMask(string name, int size, Color32[] pixels) =>
+            CreateTexture(name, size, pixels, true, TextureWrapMode.Repeat);
+
+        /// <summary>水平〜見下ろしではほぼ一定、見上げたときと輪郭付近では自然に消える光。</summary>
+        public static Texture2D CreateMatCap()
+        {
+            const float low = 0.12f, high = 0.50f;
+            var px = new Color32[MatCapSize * MatCapSize];
+            for (int y = 0; y < MatCapSize; y++)
+            {
+                for (int x = 0; x < MatCapSize; x++)
+                {
+                    float u = (x + 0.5f) / MatCapSize * 2f - 1f, v = (y + 0.5f) / MatCapSize * 2f - 1f;
+                    float q = v > high ? (v - high) / 0.24f : v < low ? (low - v) / 0.22f : 0f;
+                    float edge = 1f - Ramp(0.78f, 0.98f, Mathf.Sqrt(u * u + v * v));
+                    byte b = (byte)Mathf.RoundToInt(Mathf.Clamp01(Mathf.Exp(-0.5f * q * q) * edge) * 255f);
+                    px[y * MatCapSize + x] = new Color32(b, b, b, 255);
+                }
+            }
+            return CreateTexture("HairGlossMatCap", MatCapSize, px, false, TextureWrapMode.Clamp);
+        }
+
+        private static Texture2D CreateTexture(string name, int size, Color32[] pixels, bool linear, TextureWrapMode wrap)
+        {
+            var t = new Texture2D(size, size, TextureFormat.RGBA32, true, linear)
+            {
+                name = name,
+                wrapMode = wrap,
+                anisoLevel = 2,
+                hideFlags = HideFlags.HideAndDontSave
             };
+            t.SetPixels32(pixels);
+            t.Apply(true, false);
+            return t;
+        }
+
+        /// <summary>PNG として保存(同名は上書き)し、読み込み設定を整える。</summary>
+        public static Texture2D SaveTexture(Texture2D source, string assetPath, bool sRGB)
+        {
+            EnsureFolderExists(Path.GetDirectoryName(assetPath).Replace('\\', '/'));
+            byte[] bytes = source.EncodeToPNG();
+            if (!File.Exists(assetPath) || !File.ReadAllBytes(assetPath).SequenceEqual(bytes))
+            {
+                File.WriteAllBytes(assetPath, bytes);
+            }
+            AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+            if (!(AssetImporter.GetAtPath(assetPath) is TextureImporter importer))
+            {
+                throw new IOException("テクスチャを読み込めませんでした: " + assetPath);
+            }
+            importer.textureType = TextureImporterType.Default;
+            importer.sRGBTexture = sRGB;
+            importer.alphaSource = TextureImporterAlphaSource.None;
+            importer.wrapMode = source.wrapMode;
+            importer.maxTextureSize = Mathf.Max(32, source.width);
+            importer.textureCompression = TextureImporterCompression.CompressedHQ;
+            importer.mipmapEnabled = true;
+            importer.streamingMipmaps = true; // VRChat のアバターでは、ミップマップのある画像に必要
+            if (EditorUtility.IsDirty(importer)) importer.SaveAndReimport();
+            return AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
         }
 
         public static void EnsureFolderExists(string assetFolderPath)
         {
-            string normalized = assetFolderPath.Replace('\\', '/').TrimEnd('/');
-            if (AssetDatabase.IsValidFolder(normalized))
-            {
-                return;
-            }
-
-            string[] parts = normalized.Split('/');
-            string current = parts[0];
-            for (int i = 1; i < parts.Length; i++)
-            {
-                string next = $"{current}/{parts[i]}";
-                if (!AssetDatabase.IsValidFolder(next))
-                {
-                    AssetDatabase.CreateFolder(current, parts[i]);
-                }
-                current = next;
-            }
+            string path = assetFolderPath.Replace('\\', '/').TrimEnd('/');
+            if (AssetDatabase.IsValidFolder(path)) return;
+            string parent = Path.GetDirectoryName(path).Replace('\\', '/');
+            EnsureFolderExists(parent);
+            AssetDatabase.CreateFolder(parent, Path.GetFileName(path));
         }
 
         public static string SanitizeFileName(string raw)
         {
-            if (string.IsNullOrEmpty(raw))
-            {
-                return "Hair";
-            }
-
-            char[] invalid = Path.GetInvalidFileNameChars();
-            string cleaned = raw;
-            for (int i = 0; i < invalid.Length; i++)
-            {
-                cleaned = cleaned.Replace(invalid[i], '_');
-            }
-            return cleaned.Replace(' ', '_');
-        }
-
-        private static void ConfigureTextureImporter(
-            string assetPath,
-            TextureImporterType type,
-            bool sRGB,
-            TextureWrapMode wrapMode,
-            int maxSize)
-        {
-            TextureImporter importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
-            if (importer == null)
-            {
-                return;
-            }
-
-            importer.textureType = type;
-            importer.sRGBTexture = sRGB;
-            importer.wrapMode = wrapMode;
-            importer.maxTextureSize = maxSize;
-            importer.mipmapEnabled = true;
-            importer.SaveAndReimport();
-        }
-
-        private static float ValueNoise(float x, float y, int seed)
-        {
-            int ix = Mathf.FloorToInt(x);
-            int iy = Mathf.FloorToInt(y);
-            float fx = x - ix;
-            float fy = y - iy;
-
-            float ux = fx * fx * (3f - 2f * fx);
-            float uy = fy * fy * (3f - 2f * fy);
-
-            float a = Hash01(ix, iy, seed);
-            float b = Hash01(ix + 1, iy, seed);
-            float c = Hash01(ix, iy + 1, seed);
-            float d = Hash01(ix + 1, iy + 1, seed);
-
-            return Mathf.Lerp(Mathf.Lerp(a, b, ux), Mathf.Lerp(c, d, ux), uy);
-        }
-
-        private static float Hash01(int x, int y, int seed)
-        {
-            unchecked
-            {
-                int h = x * 374761393 + y * 668265263 + seed * 1442695041;
-                h = (h ^ (h >> 13)) * 1274126177;
-                h ^= h >> 16;
-                return (h & 0x00FFFFFF) / 16777215f;
-            }
+            if (string.IsNullOrWhiteSpace(raw)) return "Hair";
+            foreach (char c in Path.GetInvalidFileNameChars()) raw = raw.Replace(c, '_');
+            return raw.Trim().Replace(' ', '_');
         }
     }
 }
