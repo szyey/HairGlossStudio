@@ -320,7 +320,9 @@ namespace HairGlossStudio.Editor
             importer.mipmapEnabled = true;
             importer.streamingMipmaps = true; // VRChat のアバターでは、ミップマップのある画像に必要
             if (EditorUtility.IsDirty(importer)) importer.SaveAndReimport();
-            return AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
+            var texture = AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
+            if (texture == null) throw new IOException("テクスチャを読み込めませんでした: " + assetPath);
+            return texture;
         }
 
         public static void EnsureFolderExists(string assetFolderPath)

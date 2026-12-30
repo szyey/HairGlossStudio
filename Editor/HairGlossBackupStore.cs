@@ -17,7 +17,7 @@ namespace HairGlossStudio.Editor
         public Material generatedMaterial;
         public string[] generatedTexturePaths;
 
-        /// <summary>この生成材質を作ったアバター(または髪)。同じアバターに再適用するときだけ上書きする。</summary>
+        /// <summary>この生成材質を作ったアバター(または髪)。以前の版との対応を保つ。</summary>
         public string ownerId;
         /// <summary>ツールが作ったままの材質の写し(手直しは含めない)。手で直した項目を見分けるのに使う。</summary>
         public Material baseline;
@@ -39,8 +39,12 @@ namespace HairGlossStudio.Editor
             var store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(assetPath);
             if (store != null) return store;
             HairTextureGenerator.EnsureFolderExists(System.IO.Path.GetDirectoryName(assetPath));
+            if (System.IO.File.Exists(assetPath))
+                throw new System.IO.IOException("対応表と同名のファイルがあります: " + assetPath);
             store = CreateInstance<HairGlossBackupStore>();
             AssetDatabase.CreateAsset(store, assetPath);
+            if (AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(assetPath) != store)
+                throw new System.IO.IOException("対応表を保存できませんでした: " + assetPath);
             return store;
         }
 
@@ -50,28 +54,51 @@ namespace HairGlossStudio.Editor
         /// </summary>
         public static bool TryResolveOriginal(Material material, Renderer renderer, int submeshIndex, out Material original)
         {
-            original = material;
-            if (material == null) return false;
+            var record = new Lookup().Resolve(material, renderer, submeshIndex, out bool applied);
+            original = applied ? record?.originalMaterial : material;
+            return applied;
+        }
 
-            RendererMaterialRecord found = null;
-            string rendererId = null;
-            // 出力先フォルダを変えたあとでも戻せるように、プロジェクト内のすべての対応表を調べる
-            foreach (string guid in AssetDatabase.FindAssets("t:" + nameof(HairGlossBackupStore)))
+        /// <summary>検出1回分の索引。ストアを追加・移動したら次の検出で読み直す。</summary>
+        internal sealed class Lookup
+        {
+            private readonly Dictionary<Material, List<RendererMaterialRecord>> byMaterial =
+                new Dictionary<Material, List<RendererMaterialRecord>>();
+
+            public Lookup()
             {
-                var store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(AssetDatabase.GUIDToAssetPath(guid));
-                if (store == null) continue;
-                foreach (RendererMaterialRecord r in store.records)
+                foreach (string guid in AssetDatabase.FindAssets("t:" + nameof(HairGlossBackupStore)))
                 {
-                    if (r.generatedMaterial != material) continue;
-                    if (found == null) { found = r; continue; }
-                    if (r.originalMaterial == found.originalMaterial) continue;
-                    if (rendererId == null) rendererId = GlobalObjectId.GetGlobalObjectIdSlow(renderer).ToString();
-                    if (r.rendererGlobalObjectId == rendererId && r.submeshIndex == submeshIndex) found = r;
+                    var store = AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(AssetDatabase.GUIDToAssetPath(guid));
+                    if (store == null) continue;
+                    foreach (var record in store.records)
+                    {
+                        if (record == null || record.generatedMaterial == null) continue;
+                        if (!byMaterial.TryGetValue(record.generatedMaterial, out var list))
+                            byMaterial[record.generatedMaterial] = list = new List<RendererMaterialRecord>();
+                        list.Add(record);
+                    }
                 }
             }
-            if (found == null) return false;
-            original = found.originalMaterial;
-            return true;
+
+            // 生成済みでも元材質が一意に決まらないときは、復元も新規適用もしない。
+            public RendererMaterialRecord Resolve(Material material, Renderer renderer, int slot, out bool applied)
+            {
+                applied = false;
+                if (material == null || !byMaterial.TryGetValue(material, out var candidates)) return null;
+                applied = true;
+                if (candidates.Count == 1) return candidates[0];
+
+                var id = GlobalObjectId.GetGlobalObjectIdSlow(renderer);
+                if (id.targetObjectId != 0 && !id.assetGUID.Empty())
+                {
+                    string key = id.ToString();
+                    var exact = candidates.FindAll(r => r.rendererGlobalObjectId == key && r.submeshIndex == slot);
+                    if (exact.Count > 0) candidates = exact;
+                }
+                var first = candidates[0];
+                return candidates.TrueForAll(r => r.originalMaterial == first.originalMaterial) ? first : null;
+            }
         }
 
         /// <summary>同じアバターの同じ元材質に、前に適用したときの記録。なければ null。</summary>

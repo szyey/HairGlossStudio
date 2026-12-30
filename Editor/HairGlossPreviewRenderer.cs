@@ -27,6 +27,7 @@ namespace HairGlossStudio.Editor
         private readonly Dictionary<Material, HairGlossTextures> textures = new Dictionary<Material, HairGlossTextures>();
         private Texture2D matCap;
         private string textureKey;
+        private readonly HashSet<Material> ready = new HashSet<Material>();
         private HairGlossProcessor processor;
         private List<HairMaterialTarget> targets;
 
@@ -61,9 +62,17 @@ namespace HairGlossStudio.Editor
             if (matCap == null) matCap = HairTextureGenerator.CreateMatCap();
 
             bool rebuild = textureKey != settings.TextureKey;
+            if (rebuild) Restore();
+            if (swapped.Count == 0 && !processor.TargetsAreCurrent())
+            {
+                Stop();
+                return;
+            }
+            ready.Clear();
             textureKey = settings.TextureKey;
             foreach (Material original in processor.Originals)
             {
+                if (processor.GetProblem(original, settings, PreviewResolution) != null) continue;
                 if (rebuild || !textures.ContainsKey(original))
                 {
                     if (textures.TryGetValue(original, out HairGlossTextures old)) old.DestroyMasks();
@@ -77,12 +86,10 @@ namespace HairGlossStudio.Editor
                 }
                 if (textures[original].ringMask != null)
                 {
-                    LilToonMaterialConfigurator.Build(material, original, settings, textures[original],
+                    var plan = LilToonMaterialConfigurator.Build(material, original, settings, textures[original],
                         processor.GetAnalysis(original, PreviewResolution).averageColor);
-                }
-                else
-                {
-                    LilToonMaterialConfigurator.CopyAll(material, original);
+                    processor.KeepEdits(material, original, plan);
+                    ready.Add(original);
                 }
                 material.name = original.name + " (Hair Gloss Preview)";
             }
@@ -101,6 +108,7 @@ namespace HairGlossStudio.Editor
             textures.Clear();
             foreach (Material m in materials.Values) UnityEngine.Object.DestroyImmediate(m);
             materials.Clear();
+            ready.Clear();
             if (matCap != null) UnityEngine.Object.DestroyImmediate(matCap);
             matCap = null;
         }
@@ -115,7 +123,12 @@ namespace HairGlossStudio.Editor
                     Material[] mats = t.renderer.sharedMaterials;
                     if (t.submeshIndex >= mats.Length) continue;
                     Material next;
-                    if (t.isSelected) next = materials[t.originalMaterial];
+                    if (mats[t.submeshIndex] != t.currentMaterial) continue;
+                    if (t.isSelected)
+                    {
+                        if (!ready.Contains(t.originalMaterial)) continue;
+                        next = materials[t.originalMaterial];
+                    }
                     else if (t.isApplied) next = t.originalMaterial;
                     else continue;
                     swapped.Add(new Entry { target = t, previous = mats[t.submeshIndex], shown = next });

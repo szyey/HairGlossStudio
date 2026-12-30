@@ -13,6 +13,7 @@ namespace HairGlossStudio.Editor
         /// <summary>輪の周りを濃くする枠。"_Main2nd" / "_Main3rd"。使わなければ null。</summary>
         public string shadeSlot;
         public float shadeAmount;
+        internal HashSet<string> written;
     }
 
     /// <summary>ツヤの設定を lilToon の材質に書き込む。プレビューと適用で同じ処理を使う。</summary>
@@ -82,20 +83,22 @@ namespace HairGlossStudio.Editor
             if (shaded) lift /= 1f - 0.85f * Mathf.GammaToLinearSpace(Mathf.Clamp01(lum));
             int blend = shaded ? 2 : 1; // 1=加算 2=スクリーン
 
+            plan.written = new HashSet<string>();
+            var writer = new Writer(target, plan.written);
             if (plan.ringSlot.StartsWith("_MatCap"))
             {
-                SetMatCap(target, plan.ringSlot, ScaleLight(gloss * amount, lift), tex, blend, s.shadowMaskStrength);
+                SetMatCap(writer, plan.ringSlot, ScaleLight(gloss * amount, lift), tex, blend, s.shadowMaskStrength);
             }
             else
             {
-                SetMainLayer(target, plan.ringSlot, ScaleLight(gloss * (amount * 0.9f), lift), tex.matCap, 4, tex.ringMask, blend, 2);
+                SetMainLayer(writer, plan.ringSlot, ScaleLight(gloss * (amount * 0.9f), lift), tex.matCap, 4, tex.ringMask, blend, 2);
             }
 
             if (shaded)
             {
                 Color tint = ShadeTint(hair, original);
                 tint.a = Mathf.Clamp01(plan.shadeAmount * Mathf.Sqrt(s.intensity));
-                SetMainLayer(target, plan.shadeSlot, tint, null, 0, tex.shadeMask, 3, 0);
+                SetMainLayer(writer, plan.shadeSlot, tint, null, 0, tex.shadeMask, 3, 0);
             }
             return plan;
         }
@@ -111,7 +114,7 @@ namespace HairGlossStudio.Editor
             target.renderQueue = source.renderQueue;
         }
 
-        private static void SetMatCap(Material m, string p, Color color, HairGlossTextures tex, int blend, float shadowMask)
+        private static void SetMatCap(Writer m, string p, Color color, HairGlossTextures tex, int blend, float shadowMask)
         {
             color.a = 1f;
             SetFloat(m, "_Use" + p.Substring(1), 1f);
@@ -138,7 +141,7 @@ namespace HairGlossStudio.Editor
         /// <param name="uvMode">0 = 通常の UV、4 = MatCap。</param>
         /// <param name="blend">1 = 加算、2 = スクリーン、3 = 乗算。</param>
         /// <param name="cull">0 = 両面、2 = 裏面なし。</param>
-        private static void SetMainLayer(Material m, string p, Color color, Texture tex, int uvMode, Texture mask, int blend, int cull)
+        private static void SetMainLayer(Writer m, string p, Color color, Texture tex, int uvMode, Texture mask, int blend, int cull)
         {
             string layer = p.Substring("_Main".Length);
             if (uvMode == 4) color.a = 1f;
@@ -200,9 +203,10 @@ namespace HairGlossStudio.Editor
         {
             if (k <= 1.001f) return c;
             if (QualitySettings.activeColorSpace != ColorSpace.Linear) return new Color(c.r * k, c.g * k, c.b * k, c.a);
-            float Scale(float v) => Mathf.LinearToGammaSpace(Mathf.GammaToLinearSpace(v) * k);
-            return new Color(Scale(c.r), Scale(c.g), Scale(c.b), c.a);
+            return new Color(Scale(c.r, k), Scale(c.g, k), Scale(c.b, k), c.a);
         }
+
+        private static float Scale(float v, float k) => Mathf.LinearToGammaSpace(Mathf.GammaToLinearSpace(v) * k);
 
         private static float Ramp(float from, float to, float x) => Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(from, to, x));
 
@@ -212,7 +216,7 @@ namespace HairGlossStudio.Editor
         /// 前回の適用後にユーザーが手で変えた項目を fresh に引き継ぐ。ツールが書き込む項目は新しい設定を優先する。
         /// 戻り値は引き継いだ項目の数。
         /// </summary>
-        public static int KeepManualEdits(Material fresh, Material original, Material current, Material baseline)
+        public static int KeepManualEdits(Material fresh, Material original, Material current, Material baseline, ISet<string> written = null)
         {
             int kept = 0;
             if (current.shader != baseline.shader && fresh.shader != current.shader)
@@ -226,6 +230,8 @@ namespace HairGlossStudio.Editor
             {
                 string p = shader.GetPropertyName(i);
                 ShaderPropertyType type = shader.GetPropertyType(i);
+                // 元の値と偶然一致しても、今回ツールが設定した項目を手直しで戻さない。
+                if (written != null && written.Contains(p)) continue;
                 if (!current.HasProperty(p) || !baseline.HasProperty(p) || !original.HasProperty(p)) continue;
                 if (Same(current, baseline, p, type) || !Same(fresh, original, p, type) || Same(fresh, current, p, type)) continue;
                 switch (type)
@@ -272,27 +278,46 @@ namespace HairGlossStudio.Editor
 
         private static bool IsFree(Material m, string toggle) => m.HasProperty(toggle) && m.GetFloat(toggle) < 0.5f;
 
-        private static void SetFloat(Material m, string p, float v)
+        private sealed class Writer
         {
-            if (m.HasProperty(p)) m.SetFloat(p, v);
+            public readonly Material material;
+            private readonly HashSet<string> written;
+
+            public Writer(Material material, HashSet<string> written)
+            {
+                this.material = material;
+                this.written = written;
+            }
+
+            public bool CanWrite(string property)
+            {
+                if (!material.HasProperty(property)) return false;
+                written.Add(property);
+                return true;
+            }
         }
 
-        private static void SetColor(Material m, string p, Color v)
+        private static void SetFloat(Writer m, string p, float v)
         {
-            if (m.HasProperty(p)) m.SetColor(p, v);
+            if (m.CanWrite(p)) m.material.SetFloat(p, v);
         }
 
-        private static void SetVector(Material m, string p, Vector4 v)
+        private static void SetColor(Writer m, string p, Color v)
         {
-            if (m.HasProperty(p)) m.SetVector(p, v);
+            if (m.CanWrite(p)) m.material.SetColor(p, v);
         }
 
-        private static void SetTexture(Material m, string p, Texture v)
+        private static void SetVector(Writer m, string p, Vector4 v)
         {
-            if (!m.HasProperty(p)) return;
-            m.SetTexture(p, v);
-            m.SetTextureScale(p, Vector2.one);
-            m.SetTextureOffset(p, Vector2.zero);
+            if (m.CanWrite(p)) m.material.SetVector(p, v);
+        }
+
+        private static void SetTexture(Writer m, string p, Texture v)
+        {
+            if (!m.CanWrite(p)) return;
+            m.material.SetTexture(p, v);
+            m.material.SetTextureScale(p, Vector2.one);
+            m.material.SetTextureOffset(p, Vector2.zero);
         }
     }
 }
