@@ -68,12 +68,20 @@ namespace HairGlossStudio.Editor
                 strands[(original, size, settings.relief)] = strand = HairTextureGenerator.StrandPattern(a, settings.relief);
             }
             float lift = LilToonMaterialConfigurator.FrontLift(plan, a.averageColor);
-            textures.ringMask = HairTextureGenerator.CreateMask("HairGlossRing", size, HairTextureGenerator.RingMask(a, strand, settings, lift));
-            if (plan.shadeSlot != null)
+            try
             {
-                textures.shadeMask = HairTextureGenerator.CreateMask("HairGlossShade", size, HairTextureGenerator.ShadeMask(a, strand, settings));
+                textures.ringMask = HairTextureGenerator.CreateMask("HairGlossRing", size, HairTextureGenerator.RingMask(a, strand, settings, lift));
+                if (plan.shadeSlot != null)
+                {
+                    textures.shadeMask = HairTextureGenerator.CreateMask("HairGlossShade", size, HairTextureGenerator.ShadeMask(a, strand, settings));
+                }
+                return textures;
             }
-            return textures;
+            catch
+            {
+                textures.DestroyMasks();
+                throw;
+            }
         }
 
         /// <summary>この材質にツヤを入れられない理由。入れられるなら null。</summary>
@@ -169,8 +177,16 @@ namespace HairGlossStudio.Editor
                 }
                 if (store != null)
                 {
-                    AssetDatabase.SaveAssets();
-                    if (EditorUtility.IsDirty(store)) throw new IOException("対応表を保存できませんでした。");
+                    // 新しい材質と対応表だけを保存する。他の作業中のアセットには触れない。
+                    foreach (Material material in generated.Values)
+                    {
+                        AssetDatabase.SaveAssetIfDirty(material);
+                        if (EditorUtility.IsDirty(material)) throw new IOException("材質を保存できませんでした。");
+                    }
+                    AssetDatabase.SaveAssetIfDirty(store);
+                    if (EditorUtility.IsDirty(store) || store.Records.Any(r =>
+                        r.baseline == null || !AssetDatabase.Contains(r.baseline) || EditorUtility.IsDirty(r.baseline)))
+                        throw new IOException("対応表を保存できませんでした。");
                 }
                 if (!TargetsAreCurrent()) throw new IOException("生成中に対象の材質が変わりました。");
             }

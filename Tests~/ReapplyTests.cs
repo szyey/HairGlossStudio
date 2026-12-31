@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using HairGlossStudio.Editor;
 
@@ -144,12 +145,137 @@ static class ReapplyTests
         Check(HairGlossProcessor.Revert(root) == 1 && r.sharedMaterials[0] == a, "exact legacy renderer and slot can revert");
     }
 
+    static void FlushDelay()
+    {
+        var callback = EditorApplication.delayCall;
+        EditorApplication.delayCall = null;
+        callback?.Invoke();
+    }
+
+    static void MovedPreview()
+    {
+        foreach (string action in new[] { "save", "prefab", "closing", "play", "reload", "stop" })
+        {
+            var source = new Material(null) { name = "Hair" };
+            var external = new Material(null) { name = "Changed" };
+            var r = Hair(source);
+            var root = Avatar(r);
+            var targets = HairTargetDetector.DetectTargets(root);
+            using (var preview = new HairGlossPreviewRenderer())
+            {
+                preview.Show(new HairGlossProcessor(root, targets), targets, new HairGlossSettings());
+                var temp = r.sharedMaterials[0];
+                var copy = Hair(temp, external, temp);
+                r.sharedMaterials = new[] { external, temp };
+                switch (action)
+                {
+                    case "save": EditorSceneManager.sceneSaving(r.gameObject.scene, "scene"); break;
+                    case "prefab": PrefabStage.prefabSaving(root); break;
+                    case "closing": EditorSceneManager.sceneClosing(r.gameObject.scene, true); break;
+                    case "play": EditorApplication.playModeStateChanged(PlayModeStateChange.ExitingEditMode); break;
+                    case "reload": AssemblyReloadEvents.beforeAssemblyReload(); break;
+                    default: preview.Stop(); break;
+                }
+                Check(temp != source && r.sharedMaterials.SequenceEqual(new[] { external, source }) &&
+                    copy.sharedMaterials.SequenceEqual(new[] { source, external, source }), action + " restores exact preview refs");
+                FlushDelay();
+                Check(!preview.IsActive && temp.destroyed && r.sharedMaterials[0] == external, action + " preserves changes");
+            }
+        }
+        Check(EditorSceneManager.sceneSaving == null && EditorSceneManager.sceneClosing == null &&
+            PrefabStage.prefabSaving == null && EditorApplication.delayCall == null, "dispose detaches callbacks");
+    }
+
+    static void PreviewCopiesAndSave()
+    {
+        var source = new Material(null) { name = "Hair" };
+        var a = Hair(source);
+        Apply(Avatar(a));
+        var generated = a.sharedMaterials[0];
+        var b = Hair(source);
+        var root = Avatar(a, b);
+        var targets = HairTargetDetector.DetectTargets(root);
+        foreach (var row in targets) row.isSelected = true;
+        using (var preview = new HairGlossPreviewRenderer())
+        {
+            var processor = new HairGlossProcessor(root, targets);
+            var settings = new HairGlossSettings();
+            preview.Show(processor, targets, settings);
+            var pa = a.sharedMaterials[0];
+            var pb = b.sharedMaterials[0];
+            Check(pa != generated && pb != source && pa != pb, "different restore destinations use distinct previews");
+            var copy = Hair(pb, pa);
+            PrefabStage.prefabSaving(root);
+            EditorSceneManager.sceneSaving(a.gameObject.scene, "scene");
+            Check(a.sharedMaterials[0] == generated && b.sharedMaterials[0] == source &&
+                copy.sharedMaterials.SequenceEqual(new[] { source, generated }), "mixed original and generated slots");
+            Check(EditorApplication.delayCall.GetInvocationList().Length == 1, "one pending resume");
+            FlushDelay();
+            Check(a.sharedMaterials[0] == pa && b.sharedMaterials[0] == pb &&
+                copy.sharedMaterials.SequenceEqual(new[] { source, generated }), "only targets resume");
+            PrefabStage.prefabSaving(root);
+        }
+        FlushDelay();
+        Check(a.sharedMaterials[0] == generated && b.sharedMaterials[0] == source, "no resume after disposal");
+    }
+
+    static void PreviewFailure()
+    {
+        var source = new Material(null) { name = "Hair" };
+        var r = Hair(source);
+        var root = Avatar(r);
+        var targets = HairTargetDetector.DetectTargets(root);
+        var processor = new HairGlossProcessor(root, targets);
+        var settings = new HairGlossSettings();
+        using (var preview = new HairGlossPreviewRenderer())
+        {
+            preview.Show(processor, targets, settings);
+            var temp = r.sharedMaterials[0];
+            var copy = Hair(temp);
+            settings.ringWidth++;
+            HairTextureGenerator.failMaskAt = 1;
+            bool failed = false;
+            try { preview.Show(processor, targets, settings); }
+            catch (InvalidOperationException) { failed = true; }
+            Check(failed && !preview.IsActive && temp.destroyed && r.sharedMaterials[0] == source &&
+                copy.sharedMaterials[0] == source, "failed regeneration restores all references");
+            preview.Show(processor, targets, settings);
+            Check(preview.IsActive && r.sharedMaterials[0] != source, "retry after failure");
+        }
+    }
+
+    static void SaveScope()
+    {
+        var source = new Material(null) { name = "Hair" };
+        var r = Hair(source);
+        var root = Avatar(r);
+        var other = new Material(null);
+        AssetDatabase.CreateAsset(other, "Assets/Unrelated.mat");
+        EditorUtility.SetDirty(other);
+        var before = AssetDatabase.assets.ToArray();
+        foreach (bool baseline in new[] { true, false })
+        {
+            AssetDatabase.failBaseline = baseline;
+            AssetDatabase.failSave = !baseline;
+            var result = Apply(root);
+            AssetDatabase.failBaseline = AssetDatabase.failSave = false;
+            Check(result.appliedSlots == 0 && result.warnings.Count > 0 && r.sharedMaterials[0] == source &&
+                before.SequenceEqual(AssetDatabase.assets), baseline ? "missing baseline" : "unsaved store");
+        }
+        Check(Apply(root).appliedSlots == 1 && EditorUtility.IsDirty(other) && AssetDatabase.globalSaves == 0,
+            "apply leaves unrelated changes unsaved");
+    }
+
     static void Main()
     {
         Detection();
         Reapply();
         Failure();
         Legacy();
+        MovedPreview();
+        PreviewCopiesAndSave();
+        PreviewFailure();
+        SaveScope();
         Console.WriteLine(passed + " checks passed");
     }
 }

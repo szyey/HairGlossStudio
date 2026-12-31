@@ -42,10 +42,18 @@ namespace HairGlossStudio.Editor
             if (System.IO.File.Exists(assetPath))
                 throw new System.IO.IOException("対応表と同名のファイルがあります: " + assetPath);
             store = CreateInstance<HairGlossBackupStore>();
-            AssetDatabase.CreateAsset(store, assetPath);
-            if (AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(assetPath) != store)
-                throw new System.IO.IOException("対応表を保存できませんでした: " + assetPath);
-            return store;
+            try
+            {
+                AssetDatabase.CreateAsset(store, assetPath);
+                if (AssetDatabase.LoadAssetAtPath<HairGlossBackupStore>(assetPath) != store)
+                    throw new System.IO.IOException("対応表を保存できませんでした: " + assetPath);
+                return store;
+            }
+            catch
+            {
+                if (!AssetDatabase.Contains(store)) DestroyImmediate(store);
+                throw;
+            }
         }
 
         /// <summary>
@@ -122,8 +130,20 @@ namespace HairGlossStudio.Editor
             record.generatedTexturePaths = texturePaths;
             if (record.baseline == null)
             {
-                record.baseline = new Material(pristine) { hideFlags = HideFlags.HideInHierarchy };
-                AssetDatabase.AddObjectToAsset(record.baseline, this);
+                var baseline = new Material(pristine) { hideFlags = HideFlags.HideInHierarchy };
+                try
+                {
+                    AssetDatabase.AddObjectToAsset(baseline, this);
+                    if (!AssetDatabase.Contains(baseline) ||
+                        AssetDatabase.GetAssetPath(baseline) != AssetDatabase.GetAssetPath(this))
+                        throw new System.IO.IOException("手直し用の比較材質を保存できませんでした。");
+                    record.baseline = baseline;
+                }
+                catch
+                {
+                    if (!AssetDatabase.Contains(baseline)) DestroyImmediate(baseline);
+                    throw;
+                }
             }
             LilToonMaterialConfigurator.CopyAll(record.baseline, pristine);
             record.baseline.name = generated.name + " (baseline)";

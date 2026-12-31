@@ -7,12 +7,17 @@ using UnityEditor;
 using UnityEngine.Rendering;
 
 namespace UnityEngine.Rendering { public enum ShaderPropertyType { Color, Vector, Texture, Float, Int } }
-namespace UnityEngine.SceneManagement { public struct Scene { } }
+namespace UnityEngine.SceneManagement { public class Scene { } }
 namespace UnityEditor.SceneManagement
 {
     public static class EditorSceneManager
     {
         public static Action<UnityEngine.SceneManagement.Scene, string> sceneSaving;
+        public static Action<UnityEngine.SceneManagement.Scene, bool> sceneClosing;
+    }
+    public static class PrefabStage
+    {
+        public static Action<GameObject> prefabSaving;
     }
 }
 namespace UnityEngine
@@ -22,7 +27,8 @@ namespace UnityEngine
         public string name;
         public HideFlags hideFlags;
         public int GetInstanceID() => GetHashCode();
-        public static void DestroyImmediate(Object o) { }
+        public bool destroyed;
+        public static void DestroyImmediate(Object o) { if (o != null) o.destroyed = true; }
     }
     public enum HideFlags { HideInHierarchy, HideAndDontSave }
     public static class Debug { public static void LogException(Exception e) { } }
@@ -106,6 +112,7 @@ namespace UnityEngine
     public class Transform : Object { public Transform parent; public bool IsChildOf(Transform t) => false; }
     public class GameObject : Object
     {
+        public UnityEngine.SceneManagement.Scene scene = new UnityEngine.SceneManagement.Scene();
         public Renderer[] renderers;
         public T GetComponentInParent<T>() where T : class => null;
         public T GetComponentInChildren<T>() where T : class => null;
@@ -113,10 +120,19 @@ namespace UnityEngine
     }
     public class Animator : Object { public bool isHuman; public Transform GetBoneTransform(HumanBodyBones h) => null; }
     public enum HumanBodyBones { Head }
+    public static class Resources
+    {
+        internal static readonly List<Renderer> loaded = new List<Renderer>();
+        public static T[] FindObjectsOfTypeAll<T>() => loaded.OfType<T>().ToArray();
+    }
     public class Renderer : Object
     {
         public Transform transform;
-        Material[] slots;
+        public GameObject gameObject = new GameObject();
+        public Renderer() { Resources.loaded.Add(this); }
+        Material[] slots = new Material[0];
+        public void GetSharedMaterials(List<Material> list) { list.Clear(); list.AddRange(slots); }
+        public void SetSharedMaterials(List<Material> list) { slots = list.ToArray(); }
         public Material[] sharedMaterials { get => slots.ToArray(); set => slots = value.ToArray(); }
         public T GetComponent<T>() where T : class => null;
     }
@@ -150,9 +166,19 @@ namespace UnityEditor
         public static string CreateFolder(string parent, string name) => parent + "/" + name + ++batches;
         public static string GUIDToAssetPath(string id) => id;
         public static void CreateAsset(object asset, string path) { assets.Add(path, asset); }
-        public static bool Contains(object item) => assets.ContainsValue(item);
-        public static void AddObjectToAsset(object a, object b) { }
-        public static void SaveAssets() { onSave?.Invoke(); }
+        static readonly Dictionary<object, object> children = new Dictionary<object, object>();
+        public static bool failBaseline, failSave;
+        public static int globalSaves;
+        public static bool Contains(object item) => assets.ContainsValue(item) || children.ContainsKey(item);
+        public static void AddObjectToAsset(object a, object b) { if (!failBaseline) children.Add(a, b); }
+        public static void SaveAssets() { globalSaves++; onSave?.Invoke(); }
+        public static void SaveAssetIfDirty(object item)
+        {
+            if (item is HairGlossStudio.Editor.HairGlossBackupStore) onSave?.Invoke();
+            if (failSave) return;
+            EditorUtility.dirty.Remove(item);
+            foreach (var x in children.Where(x => x.Value == item)) EditorUtility.dirty.Remove(x.Key);
+        }
         public static string[] FindAssets(string s)
         {
             searches++;
@@ -160,7 +186,8 @@ namespace UnityEditor
         }
         public static T LoadAssetAtPath<T>(string path) where T : class =>
             assets.TryGetValue(path, out var asset) ? asset as T : null;
-        public static string GetAssetPath(object o) => assets.FirstOrDefault(x => x.Value == o).Key ?? "";
+        public static string GetAssetPath(object o) => children.TryGetValue(o, out var parent)
+            ? GetAssetPath(parent) : assets.FirstOrDefault(x => x.Value == o).Key ?? "";
         public static bool DeleteAsset(string path)
         {
             foreach (var p in assets.Keys.Where(p => p.StartsWith(path + "/")).ToArray()) assets.Remove(p);
@@ -169,8 +196,10 @@ namespace UnityEditor
     }
     public static class EditorUtility
     {
-        public static void SetDirty(object o) { }
-        public static bool IsDirty(object o) => false;
+        public static bool IsPersistent(object o) => AssetDatabase.Contains(o);
+        internal static readonly HashSet<object> dirty = new HashSet<object>();
+        public static void SetDirty(object o) { dirty.Add(o); }
+        public static bool IsDirty(object o) => dirty.Contains(o);
         public static void DisplayProgressBar(string a, string b, float c) { }
         public static void ClearProgressBar() { }
     }
@@ -216,11 +245,15 @@ namespace HairGlossStudio.Editor
     public class HairGlossTextures { public Texture2D ringMask, shadeMask, matCap; public void DestroyMasks() { } }
     public static class HairTextureGenerator
     {
-        public static int failAt;
+        public static int failAt, failMaskAt;
         public static void EnsureFolderExists(string p) { }
         public static string SanitizeFileName(string p) => p;
         public static float[] StrandPattern(params object[] d) => new float[0];
-        public static Texture2D CreateMask(params object[] d) => new Texture2D();
+        public static Texture2D CreateMask(params object[] d)
+        {
+            if (--failMaskAt == 0) throw new InvalidOperationException("simulated mask failure");
+            return new Texture2D();
+        }
         public static object RingMask(params object[] d) => null;
         public static object ShadeMask(params object[] d) => null;
         public static Texture2D CreateMatCap() => new Texture2D();

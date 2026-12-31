@@ -52,7 +52,7 @@ namespace HairGlossStudio.Editor
 
         private void OnUndoRedo()
         {
-            if (previewRenderer.IsActive) return;
+            // Undo でスロット構成が変わる場合がある。プレビューを解除して読み直す。
             ReloadKeepingSelection();
             Repaint();
         }
@@ -270,7 +270,18 @@ namespace HairGlossStudio.Editor
         private void UpdatePreview()
         {
             HairGlossProcessor p = GetProcessor();
-            previewRenderer.Show(p, targets, settings);
+            try
+            {
+                previewRenderer.Show(p, targets, settings);
+            }
+            catch (System.Exception error) when (!(error is ExitGUIException))
+            {
+                processor = null;
+                statusMessage = "プレビューを中止しました。 " + error.Message;
+                statusMessageType = MessageType.Error;
+                Debug.LogException(error);
+                return;
+            }
             if (!previewRenderer.IsActive)
             {
                 LoadTargets();
