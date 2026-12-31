@@ -68,23 +68,62 @@ namespace HairGlossStudio.Editor
                 strands[(original, size, settings.relief)] = strand = HairTextureGenerator.StrandPattern(a, settings.relief);
             }
             float lift = LilToonMaterialConfigurator.FrontLift(plan, a.averageColor);
-            textures.ringMask = HairTextureGenerator.CreateMask("HairGlossRing", size, HairTextureGenerator.RingMask(a, strand, settings, lift));
-            if (plan.shadeSlot != null)
+            try
             {
-                textures.shadeMask = HairTextureGenerator.CreateMask("HairGlossShade", size, HairTextureGenerator.ShadeMask(a, strand, settings));
+                textures.ringMask = HairTextureGenerator.CreateMask("HairGlossRing", size, HairTextureGenerator.RingMask(a, strand, settings, lift));
+                if (plan.shadeSlot != null)
+                {
+                    textures.shadeMask = HairTextureGenerator.CreateMask("HairGlossShade", size, HairTextureGenerator.ShadeMask(a, strand, settings));
+                }
+                return textures;
             }
-            return textures;
+            catch
+            {
+                textures.DestroyMasks();
+                throw;
+            }
         }
 
         /// <summary>この材質にツヤを入れられない理由。入れられるなら null。</summary>
         public string GetProblem(Material original, HairGlossSettings settings, int size)
         {
+            if (targets.Where(t => t.isSelected && t.isApplied && t.originalMaterial == original)
+                .Select(t => t.currentMaterial).Distinct().Skip(1).Any())
+                return "複数の異なる適用版が選ばれています。部位を分けて適用してください";
             if (!settings.enableAngelRing && !settings.softGlow) return "「天使の輪」と「淡い光」が両方オフです";
             HairAnalysis a = GetAnalysis(original, size);
             if (!a.hasCoverage) return "メッシュの UV を読み取れませんでした";
             return LilToonMaterialConfigurator.ComputePlan(original, settings, a.averageColor).ringSlot == null
                 ? "MatCap とメインカラーの枠がすべて使用中です"
                 : null;
+        }
+
+        // ウィンドウを開いたまま、外部で材質やスロットが変わった場合に古い選択を適用しない。
+        internal bool TargetsAreCurrent()
+        {
+            if (root == null) return false;
+            var renderers = new HashSet<Renderer>(root.GetComponentsInChildren<Renderer>(true));
+            foreach (var group in targets.Where(t => t.IsSupported && (t.isApplied || t.isSelected)).GroupBy(t => t.renderer))
+            {
+                if (group.Key == null || !renderers.Contains(group.Key)) return false;
+                var mesh = HairTargetDetector.GetMesh(group.Key);
+                var mats = group.Key.sharedMaterials;
+                foreach (var t in group)
+                {
+                    int slot = t.submeshIndex;
+                    if (mesh == null || mesh != t.mesh || t.currentMaterial == null || t.originalMaterial == null ||
+                        slot < 0 || slot >= mesh.subMeshCount || slot >= mats.Length || mats[slot] != t.currentMaterial) return false;
+                }
+            }
+            return true;
+        }
+
+        internal int KeepEdits(Material fresh, Material original, GlossPlan plan)
+        {
+            var previous = targets.FirstOrDefault(t => t.isSelected && t.originalMaterial == original &&
+                t.record != null && t.record.baseline != null);
+            if (previous == null) return 0;
+            return LilToonMaterialConfigurator.KeepManualEdits(fresh, original, previous.currentMaterial, previous.record.baseline, plan.written);
         }
 
         // ---------------------------------------------------------------- 適用
@@ -94,28 +133,76 @@ namespace HairGlossStudio.Editor
             string rootFolder = NormalizeFolder(settings.outputFolder);
             var result = new ApplyResult { folder = $"{rootFolder}/{HairTextureGenerator.SanitizeFileName(root.name)}" };
             var generated = new Dictionary<Material, Material>();
-            var failed = new HashSet<Material>();
+            if (!TargetsAreCurrent())
+            {
+                result.warnings.Add("一覧を開いた後に材質が変わりました。対象を確認してもう一度適用してください。");
+                return result;
+            }
+
             Texture2D matCap = null;
             HairGlossBackupStore store = null;
-
+            string batchGuid = null;
             try
             {
                 int index = 0;
                 foreach (Material original in groups.Keys)
                 {
                     EditorUtility.DisplayProgressBar("Hair Gloss Studio", $"ツヤを作っています: {original.name}", (float)index++ / groups.Count);
-                    string problem = GetProblem(original, settings, settings.textureResolution);
-                    if (problem != null)
+                    try
                     {
-                        result.warnings.Add($"{original.name}: {problem}");
-                        failed.Add(original);
-                        continue;
+                        string problem = GetProblem(original, settings, settings.textureResolution);
+                        if (problem != null)
+                        {
+                            result.warnings.Add($"{original.name}: {problem}");
+                            continue;
+                        }
+                        // 適用ごとに新規フォルダ。別のアバターや Undo が指す以前の版は変更しない。
+                        if (store == null)
+                        {
+                            HairTextureGenerator.EnsureFolderExists(result.folder);
+                            batchGuid = AssetDatabase.CreateFolder(result.folder, "Gloss");
+                            if (string.IsNullOrEmpty(batchGuid)) throw new IOException("出力フォルダを作成できませんでした。");
+                            result.folder = AssetDatabase.GUIDToAssetPath(batchGuid);
+                            if (string.IsNullOrEmpty(result.folder)) throw new IOException("出力フォルダを確認できませんでした。");
+                            store = HairGlossBackupStore.LoadOrCreate($"{result.folder}/HairGlossBackupStore.asset");
+                            matCap = SaveMatCap($"{result.folder}/HairGlossMatCap.png");
+                        }
+                        generated[original] = SaveMaterial(store, original, settings, matCap, result);
                     }
-                    if (store == null) store = HairGlossBackupStore.LoadOrCreate($"{rootFolder}/HairGlossBackupStore.asset");
-                    if (matCap == null) matCap = SaveMatCap($"{rootFolder}/HairGlossMatCap.png");
-                    generated[original] = SaveMaterial(store, original, settings, matCap, result);
+                    finally
+                    {
+                        analyses.Remove((original, settings.textureResolution));
+                        strands.Remove((original, settings.textureResolution, settings.relief));
+                    }
                 }
-                AssetDatabase.SaveAssets();
+                if (store != null)
+                {
+                    // 新しい材質と対応表だけを保存する。他の作業中のアセットには触れない。
+                    foreach (Material material in generated.Values)
+                    {
+                        AssetDatabase.SaveAssetIfDirty(material);
+                        if (EditorUtility.IsDirty(material)) throw new IOException("材質を保存できませんでした。");
+                    }
+                    AssetDatabase.SaveAssetIfDirty(store);
+                    if (EditorUtility.IsDirty(store) || store.Records.Any(r =>
+                        r.baseline == null || !AssetDatabase.Contains(r.baseline) || EditorUtility.IsDirty(r.baseline)))
+                        throw new IOException("対応表を保存できませんでした。");
+                }
+                if (!TargetsAreCurrent()) throw new IOException("生成中に対象の材質が変わりました。");
+            }
+            catch (Exception error)
+            {
+                // 参照を切り替える前なので、今回新設したフォルダだけを取り消せる。
+                result.keptEdits = 0;
+                result.warnings.Add("適用を中止しました。 " + error.Message);
+                if (!string.IsNullOrEmpty(batchGuid))
+                {
+                    var path = AssetDatabase.GUIDToAssetPath(batchGuid);
+                    if (!string.IsNullOrEmpty(path) && !AssetDatabase.DeleteAsset(path))
+                        result.warnings.Add("未使用の生成物が残りました: " + path);
+                }
+                Debug.LogException(error);
+                return result;
             }
             finally
             {
@@ -123,75 +210,69 @@ namespace HairGlossStudio.Editor
             }
 
             result.materials = generated.Count;
-            SwapSlots(t =>
+            try
             {
-                if (t.isSelected && t.IsSupported)
+                SwapSlots(t =>
                 {
-                    if (generated.TryGetValue(t.originalMaterial, out Material m)) { result.appliedSlots++; return m; }
-                    return null; // 作れなかった材質は、今の見た目のまま残す
-                }
-                // 一覧で選択を外した行は、元の材質に戻す
-                if (!t.isApplied || t.originalMaterial == null) return null;
-                result.revertedSlots++;
-                return t.originalMaterial;
-            }, targets, "Hair Gloss Studio を適用");
+                    if (!t.IsSupported) return null;
+                    if (t.isSelected)
+                    {
+                        if (generated.TryGetValue(t.originalMaterial, out Material m)) { result.appliedSlots++; return m; }
+                        return null; // 作れなかった材質は、今の見た目のまま残す
+                    }
+                    // 一覧で選択を外した行は、元の材質に戻す
+                    if (!t.isApplied || t.originalMaterial == null) return null;
+                    result.revertedSlots++;
+                    return t.originalMaterial;
+                }, targets, "Hair Gloss Studio を適用");
+            }
+            catch (Exception error)
+            {
+                result.appliedSlots = result.revertedSlots = result.keptEdits = 0;
+                result.warnings.Add("材質の差し替えに失敗しました。生成物は残しています: " + result.folder);
+                Debug.LogException(error);
+            }
             return result;
         }
 
         private Material SaveMaterial(HairGlossBackupStore store, Material original, HairGlossSettings settings, Texture2D matCap, ApplyResult result)
         {
-            RendererMaterialRecord record = store.FindReusable(root, original);
-            string basePath = record != null && record.generatedTexturePaths != null && record.generatedTexturePaths.Length > 0
-                ? record.generatedTexturePaths[0].Replace("_Ring.png", "")
-                : UniqueBasePath(result.folder, original);
-
+            string basePath = UniqueBasePath(result.folder, original);
             HairGlossTextures masks = CreateMasks(original, settings, settings.textureResolution);
             var paths = new List<string> { basePath + "_Ring.png" };
-            HairGlossTextures saved;
+            Material fresh = null;
+            Material asset = null;
             try
             {
-                saved = new HairGlossTextures { matCap = matCap, ringMask = HairTextureGenerator.SaveTexture(masks.ringMask, paths[0], false) };
-                string shadePath = basePath + "_Shade.png";
+                var saved = new HairGlossTextures
+                {
+                    matCap = matCap,
+                    ringMask = HairTextureGenerator.SaveTexture(masks.ringMask, paths[0], false)
+                };
                 if (masks.shadeMask != null)
                 {
+                    string shadePath = basePath + "_Shade.png";
                     saved.shadeMask = HairTextureGenerator.SaveTexture(masks.shadeMask, shadePath, false);
                     paths.Add(shadePath);
                 }
-                else if (record != null && record.generatedTexturePaths.Contains(shadePath))
-                {
-                    AssetDatabase.DeleteAsset(shadePath);
-                }
+                Color hair = GetAnalysis(original, settings.textureResolution).averageColor;
+                fresh = new Material(original);
+                var plan = LilToonMaterialConfigurator.Build(fresh, original, settings, saved, hair);
+                asset = new Material(fresh);
+                result.keptEdits += KeepEdits(asset, original, plan);
+                string path = basePath + "_HairGloss.mat";
+                AssetDatabase.CreateAsset(asset, path);
+                if (AssetDatabase.LoadAssetAtPath<Material>(path) != asset)
+                    throw new IOException("材質を保存できませんでした: " + path);
+                store.Register(null, root, original, asset, fresh, paths.ToArray());
+                return asset;
             }
             finally
             {
                 masks.DestroyMasks();
+                if (fresh != null) UnityEngine.Object.DestroyImmediate(fresh);
+                if (asset != null && !AssetDatabase.Contains(asset)) UnityEngine.Object.DestroyImmediate(asset);
             }
-
-            Color hair = GetAnalysis(original, settings.textureResolution).averageColor;
-            var fresh = new Material(original);
-            LilToonMaterialConfigurator.Build(fresh, original, settings, saved, hair);
-
-            Material asset;
-            if (record != null)
-            {
-                asset = record.generatedMaterial;
-                var merged = new Material(fresh);
-                if (record.baseline != null)
-                {
-                    result.keptEdits += LilToonMaterialConfigurator.KeepManualEdits(merged, original, asset, record.baseline);
-                }
-                LilToonMaterialConfigurator.CopyAll(asset, merged);
-                EditorUtility.SetDirty(asset);
-                UnityEngine.Object.DestroyImmediate(merged);
-            }
-            else
-            {
-                asset = new Material(fresh);
-                AssetDatabase.CreateAsset(asset, basePath + "_HairGloss.mat");
-            }
-            store.Register(record, root, original, asset, fresh, paths.ToArray());
-            UnityEngine.Object.DestroyImmediate(fresh);
-            return asset;
         }
 
         private static Texture2D SaveMatCap(string path)
@@ -206,7 +287,9 @@ namespace HairGlossStudio.Editor
         {
             string name = $"{folder}/{HairTextureGenerator.SanitizeFileName(original.name)}";
             string path = name;
-            for (int i = 2; File.Exists(path + "_HairGloss.mat") || File.Exists(path + "_Ring.png"); i++) path = $"{name}_{i}";
+            for (int i = 2; File.Exists(path + "_HairGloss.mat") || File.Exists(path + "_Ring.png") ||
+                File.Exists(path + "_Shade.png") || AssetDatabase.LoadAssetAtPath<Material>(path + "_HairGloss.mat") != null; i++)
+                path = $"{name}_{i}";
             return path;
         }
 
@@ -233,23 +316,38 @@ namespace HairGlossStudio.Editor
 
         private static void SwapSlots(Func<HairMaterialTarget, Material> choose, List<HairMaterialTarget> targets, string undoName)
         {
-            foreach (IGrouping<Renderer, HairMaterialTarget> group in targets.Where(t => t.renderer != null).GroupBy(t => t.renderer))
+            Undo.IncrementCurrentGroup();
+            int groupId = Undo.GetCurrentGroup();
+            try
             {
-                Material[] mats = group.Key.sharedMaterials;
-                bool changed = false;
-                foreach (HairMaterialTarget t in group)
+                foreach (IGrouping<Renderer, HairMaterialTarget> group in targets.Where(t => t.renderer != null).GroupBy(t => t.renderer))
                 {
-                    if (t.submeshIndex >= mats.Length) continue;
-                    Material next = choose(t);
-                    if (next == null || mats[t.submeshIndex] == next) continue;
-                    mats[t.submeshIndex] = next;
-                    changed = true;
+                    Material[] mats = group.Key.sharedMaterials;
+                    bool changed = false;
+                    foreach (HairMaterialTarget t in group)
+                    {
+                        if (t.submeshIndex >= mats.Length) continue;
+                        Material next = choose(t);
+                        if (next == null || mats[t.submeshIndex] == next) continue;
+                        mats[t.submeshIndex] = next;
+                        changed = true;
+                    }
+                    if (!changed) continue;
+                    Undo.RegisterCompleteObjectUndo(group.Key, undoName);
+                    group.Key.sharedMaterials = mats;
+                    EditorUtility.SetDirty(group.Key);
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(group.Key);
                 }
-                if (!changed) continue;
-                Undo.RecordObject(group.Key, undoName);
-                group.Key.sharedMaterials = mats;
-                EditorUtility.SetDirty(group.Key);
-                PrefabUtility.RecordPrefabInstancePropertyModifications(group.Key);
+                Undo.CollapseUndoOperations(groupId);
+            }
+            catch
+            {
+                Undo.RevertAllDownToGroup(groupId);
+                throw;
+            }
+            finally
+            {
+                Undo.IncrementCurrentGroup();
             }
         }
     }

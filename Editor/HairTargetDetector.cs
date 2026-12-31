@@ -10,12 +10,14 @@ namespace HairGlossStudio.Editor
     {
         public Renderer renderer;
         public int submeshIndex;
+        internal Mesh mesh;
         /// <summary>今スロットに入っている材質。</summary>
         public Material currentMaterial;
         /// <summary>ツヤを入れる前の材質。未適用なら currentMaterial と同じ。</summary>
         public Material originalMaterial;
         /// <summary>このツールが作った材質が入っている。</summary>
         public bool isApplied;
+        internal RendererMaterialRecord record;
         public bool isSelected;
         public bool isHairCandidate;
         /// <summary>対象にできない理由。対象にできるなら null。</summary>
@@ -34,7 +36,7 @@ namespace HairGlossStudio.Editor
         private static readonly Regex StrongHair = new Regex(@"hair(?!pin|band|clip|tie|ring|comb|acc|ornament|_acc|_pin)|髪(?!飾り|留め)|kami|ヘア(?!ピン|バンド|アクセ)|bangs?|maegami|ushirogami|ahoge|アホ毛|エクステ|もみあげ|momiage|twintail|ponytail|ツインテ|ポニーテ|braid|plait|三つ編み", RegexOptions.IgnoreCase);
         // 髪の部位かもしれない名前。これだけでは髪と判断しない
         private static readonly Regex WeakHair = new Regex(@"front|back|side|tail|bun|bob|bang|前|後|横|おさげ", RegexOptions.IgnoreCase);
-        private static readonly Regex NotHair = new Regex(@"face|body|skin|eye|mouth|teeth|tooth|tongue|brow(?!n)|lash|顔|肌|体|目|まつ毛|眉|口|歯|舌|cloth|wear|shoe|boots|衣装|服", RegexOptions.IgnoreCase);
+        private static readonly Regex NotHair = new Regex(@"face|body|skin|eye|mouth|teeth|tooth|tongue|brow(?!n)|lash|顔|肌|体|目|まつ毛|眉|口|歯|舌|cloth|wear|shoe|boots|衣装|服|shirt|dress|skirt|pants|jacket|outfit|シャツ|ドレス|スカート|パンツ", RegexOptions.IgnoreCase);
         private static readonly Regex NotHairMaterial = new Regex(@"metal|silver|gold|gem|jewel|pearl|ribbon|lace|pierc|acce|ornament|choker|bow|button|glass|chain|bandage|eyemask|金属|宝石|リボン|レース", RegexOptions.IgnoreCase);
         private static readonly Regex Skin = new Regex(@"face|body|skin|head_mesh|顔|肌|体", RegexOptions.IgnoreCase);
         private static readonly Regex Ornament = new Regex(@"ribbon|リボン|bow|lace|レース|choker|accessor|_acc_|acce|ornament|飾り|pin|clip|ピン|クリップ|flower|花|hat|帽|crown|tiara|halo|kanzashi|かんざし|earring|pierce|piercing|ピアス|イヤリング|耳飾り|eyemask|bandage|tangle", RegexOptions.IgnoreCase);
@@ -48,6 +50,7 @@ namespace HairGlossStudio.Editor
             var results = new List<HairMaterialTarget>();
             if (root == null) return results;
 
+            var lookup = new HairGlossBackupStore.Lookup();
             Transform head = FindHead(root);
             foreach (Renderer renderer in root.GetComponentsInChildren<Renderer>(true))
             {
@@ -57,20 +60,26 @@ namespace HairGlossStudio.Editor
                 for (int i = 0; i < materials.Length && i < mesh.subMeshCount; i++)
                 {
                     if (materials[i] == null) continue;
-                    bool applied = HairGlossBackupStore.TryResolveOriginal(materials[i], renderer, i, out Material original);
+                    var record = lookup.Resolve(materials[i], renderer, i, out bool applied);
+                    Material original = applied ? record?.originalMaterial : materials[i];
                     results.Add(new HairMaterialTarget
                     {
                         renderer = renderer,
                         submeshIndex = i,
+                        mesh = mesh,
                         currentMaterial = materials[i],
                         originalMaterial = original,
                         isApplied = applied,
-                        unsupportedReason = GetUnsupportedReason(original)
+                        record = record,
+                        isHairCandidate = applied,
+                        unsupportedReason = applied && record == null
+                            ? "元の材質の候補が複数あるため、変更しません"
+                            : GetUnsupportedReason(original)
                     });
                 }
             }
 
-            bool anyHair = false;
+            bool anyHair = results.Any(t => t.isApplied);
             foreach (IGrouping<Material, HairMaterialTarget> group in results.Where(t => t.originalMaterial != null).GroupBy(t => t.originalMaterial))
             {
                 List<HairMaterialTarget> slots = group.ToList();
@@ -86,7 +95,9 @@ namespace HairGlossStudio.Editor
                 // 髪のオブジェクトを直接指定したが、名前では分からない場合
                 foreach (HairMaterialTarget t in results)
                 {
-                    t.isHairCandidate = !IsOrnament(t.renderer.name) && !Skin.IsMatch(t.renderer.name);
+                    var names = t.renderer.name + " " + GetMesh(t.renderer).name + " " + t.originalMaterial.name;
+                    t.isHairCandidate = !IsOrnament(names) && !NotHair.IsMatch(names) &&
+                        !NotHairMaterial.IsMatch(names) && !Skin.IsMatch(names);
                 }
             }
 

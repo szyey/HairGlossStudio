@@ -285,16 +285,22 @@ namespace HairGlossStudio.Editor
 
         private static Texture2D CreateTexture(string name, int size, Color32[] pixels, bool linear, TextureWrapMode wrap)
         {
-            var t = new Texture2D(size, size, TextureFormat.RGBA32, true, linear)
+            var t = new Texture2D(size, size, TextureFormat.RGBA32, true, linear);
+            try
             {
-                name = name,
-                wrapMode = wrap,
-                anisoLevel = 2,
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            t.SetPixels32(pixels);
-            t.Apply(true, false);
-            return t;
+                t.name = name;
+                t.wrapMode = wrap;
+                t.anisoLevel = 2;
+                t.hideFlags = HideFlags.HideAndDontSave;
+                t.SetPixels32(pixels);
+                t.Apply(true, false);
+                return t;
+            }
+            catch
+            {
+                Object.DestroyImmediate(t);
+                throw;
+            }
         }
 
         /// <summary>PNG として保存(同名は上書き)し、読み込み設定を整える。</summary>
@@ -320,7 +326,9 @@ namespace HairGlossStudio.Editor
             importer.mipmapEnabled = true;
             importer.streamingMipmaps = true; // VRChat のアバターでは、ミップマップのある画像に必要
             if (EditorUtility.IsDirty(importer)) importer.SaveAndReimport();
-            return AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
+            var texture = AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
+            if (texture == null) throw new IOException("テクスチャを読み込めませんでした: " + assetPath);
+            return texture;
         }
 
         public static void EnsureFolderExists(string assetFolderPath)

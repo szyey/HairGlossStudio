@@ -738,9 +738,10 @@ namespace HairGlossStudio.Editor
             Color[] px;
             RenderTexture rt = RenderTexture.GetTemporary(s, s, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
             RenderTexture prev = RenderTexture.active;
-            var read = new Texture2D(s, s, TextureFormat.RGBA32, false, false);
+            Texture2D read = null;
             try
             {
+                read = new Texture2D(s, s, TextureFormat.RGBA32, false, false);
                 Graphics.Blit(tex, rt);
                 RenderTexture.active = rt;
                 read.ReadPixels(new Rect(0, 0, s, s), 0, 0);
@@ -751,7 +752,7 @@ namespace HairGlossStudio.Editor
             {
                 RenderTexture.active = prev;
                 RenderTexture.ReleaseTemporary(rt);
-                Object.DestroyImmediate(read);
+                if (read != null) Object.DestroyImmediate(read);
             }
 
             // 黒髪に白い余白や飾りの色が混ざると、平均が実際より明るくなる。かけ離れて明るい画素は数えない

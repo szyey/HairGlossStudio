@@ -52,7 +52,7 @@ namespace HairGlossStudio.Editor
 
         private void OnUndoRedo()
         {
-            if (previewRenderer.IsActive) return;
+            // Undo でスロット構成が変わる場合がある。プレビューを解除して読み直す。
             ReloadKeepingSelection();
             Repaint();
         }
@@ -270,7 +270,25 @@ namespace HairGlossStudio.Editor
         private void UpdatePreview()
         {
             HairGlossProcessor p = GetProcessor();
-            previewRenderer.Show(p, targets, settings);
+            try
+            {
+                previewRenderer.Show(p, targets, settings);
+            }
+            catch (System.Exception error) when (!(error is ExitGUIException))
+            {
+                processor = null;
+                statusMessage = "プレビューを中止しました。 " + error.Message;
+                statusMessageType = MessageType.Error;
+                Debug.LogException(error);
+                return;
+            }
+            if (!previewRenderer.IsActive)
+            {
+                LoadTargets();
+                statusMessage = "材質が変わったため、一覧を更新しました。対象を確認してください。";
+                statusMessageType = MessageType.Warning;
+                return;
+            }
             List<string> problems = p.Originals
                 .Select(m => (m, problem: p.GetProblem(m, settings, HairGlossPreviewRenderer.PreviewResolution)))
                 .Where(x => x.problem != null).Select(x => $"{x.m.name}: {x.problem}").ToList();
@@ -302,7 +320,7 @@ namespace HairGlossStudio.Editor
             int restored = HairGlossProcessor.Revert(targetRoot);
             int missing = HairTargetDetector.DetectTargets(targetRoot, true).Count(t => t.isApplied);
             LoadTargets();
-            statusMessage = $"{restored} か所を元の材質に戻しました。" + (missing > 0 ? $"\n元の材質が見つからないため、{missing} か所はそのままです。" : "");
+            statusMessage = $"{restored} か所を元の材質に戻しました。" + (missing > 0 ? $"\n元の材質を特定できないため、{missing} か所はそのままです。" : "");
             statusMessageType = missing > 0 ? MessageType.Warning : MessageType.Info;
         }
     }
